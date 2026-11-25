@@ -1,0 +1,38 @@
+{
+  "name": "cloudsync",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "npm@11.17.0",
+  "engines": {
+    "node": ">=24.19.0 <27"
+  },
+  "scripts": {
+    "build:plugin": "node scripts/build-plugin.mjs",
+    "lint": "eslint . --max-warnings 0",
+    "check": "npm run lint && npm run typecheck && npm test && npm run test:conformance && npm run release:verify",
+    "release:package": "node scripts/package-release.mjs",
+    "release:verify": "node scripts/verify-release.mjs",
+    "release:verify-image": "bash scripts/verify-release-image.sh",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test 'tests/**/*.test.ts'",
+    "test:conformance": "node --test --test-timeout=120000 'tests/**/*.conformance.ts'",
+    "test:service": "node --test --test-timeout=30000 tests/service.conformance.ts",
+    "test:client": "node --test --test-timeout=30000 tests/client.conformance.ts",
+    "test:operator": "node --test --test-timeout=120000 tests/operator.conformance.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.4",
+    "esbuild": "0.28.2",
+    "eslint": "10.16.0",
+    "fake-indexeddb": "6.2.8",
+    "obsidian": "1.14.4",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.4.0"
+  }
+}

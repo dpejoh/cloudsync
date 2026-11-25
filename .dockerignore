@@ -1,0 +1,10 @@
+*
+!LICENSE
+!src/
+!src/protocol/
+!src/protocol/**
+!src/server/
+!src/server/**
+!deploy/
+!deploy/Dockerfile
+!deploy/server-package.json
