@@ -1,0 +1,21 @@
+# Client core and byte encodings
+
+The client authenticates remote metadata and downloads before mutating the vault. It serializes pull and push work and derives changes from bytes and recorded revisions. A positively confirmed deletion is required for an outbound tombstone. A pinned snapshot installs a checkpoint after all pages have been authenticated and resolved. A snapshot omission preserves any affected local file. Generation recovery requires explicit confirmation and preserves local bytes that differ from the restored head.
+
+The host adapter provides atomic journal replacement, exclusive create, and conditional replacement and removal. The core journals incoming bytes and prior local bytes before mutating. Hosts that cannot guarantee a conditional replacement report it as unsupported. The reconciler keeps the current file and creates a conflict copy where it can guarantee exclusive creation. Local conflict copies stay on their device, and the owner can move a copy to an ordinary file path to share it. Local journal storage can contain temporary plaintext and should be kept private to the application.
+
+## Portable paths
+
+Paths are relative NFC strings with slash separators. The policy disallows empty, reserved, trailing-period or trailing-space segments and platform-forbidden characters. The defaults exclude `.obsidian`, `.trash`, and `.cloudsync` at the root. Hosts can supply their configured Obsidian and private storage roots. Collisions use NFC followed by lower, upper, and lower Unicode case mappings applied per code point, followed by NFC. Parent and child file paths conflict under the same policy. The portable casing tests must pass on supported Obsidian runtimes.
+
+## v1 cryptographic encoding
+
+Every derivation starts from the 32-byte owner-held vault key. Use HKDF-SHA-256 and UTF-8 encodings of the compact JSON arrays shown below. Identifiers follow the HTTP contract. Each version receives 32 fresh random salt bytes. The derivation info for its AES-256-GCM keys is `['cloudsync', 1, domain, vaultId, fileId, versionId]`, with domain `version-data`, `path` or `descriptor`. Each ciphertext appends a 16-byte GCM authentication tag.
+
+- For chunk index `i`, the nonce is eight zero bytes followed by the unsigned 32-bit big-endian encoding of `i + 1`. Its authenticated data is `['cloudsync', 1, 'chunk', vaultId, fileId, versionId, i, plaintextLength]`.
+- The path plaintext is a UTF-8 portable path. Its nonce is twelve zero bytes under the version-specific path key. Its authenticated data is `['cloudsync', 1, 'path', vaultId, fileId, versionId]`.
+- The descriptor plaintext is `[1, pathCiphertextBase64url, plaintextLength]`. Its nonce is twelve zero bytes under the separately derived descriptor key. Its authenticated data is `['cloudsync', 1, 'descriptor', vaultId, fileId, versionId, operationId, kind, issuedAtMs, expectedFileRevision, expectedNamespaceRevisionOrNull, restoredFromRevisionOrNull, pathTagOrNull, [[blobId, ciphertextLength], ...]]`. The wire field is the unpadded base64url encoding of the salt concatenated with the descriptor ciphertext.
+- The path tag is the unpadded base64url encoding of HMAC-SHA-256 over the UTF-8 collision key. Its 256-bit HMAC key uses an empty HKDF salt and `['cloudsync', 1, 'path-tag', vaultId]` as info. The server can observe matching tags within a vault. A tombstone carries an authenticated encrypted path and a null public tag.
+- The bootstrap proof derives a separate 256-bit HMAC-SHA-256 key using empty HKDF salt and `['cloudsync', 1, 'bootstrap-proof', vaultId]` as info. The same byte encoding is the HMAC input. The server stores a SHA-256 verifier of the proof and authorizes only devices with the matching proof to upload or commit.
+
+Keep the generated ciphertext and exact request in the outbound journal until the server returns a matching result. The v1 vectors in `tests/client-crypto.test.ts` cover the path tag, descriptor, chunk order and size, vault binding, operation identity and namespace base. The server assigns revision numbers after the client seals a mutation. The client checks these numbers against its prior contiguous checkpoint and each file's authenticated expected revision. A device enrolling without an independently verified checkpoint cannot establish freshness.
