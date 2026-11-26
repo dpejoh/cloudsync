@@ -1,0 +1,4 @@
+CLOUDSYNC_HOSTNAME=sync.example.net
+CLOUDSYNC_DATA_DIR=/srv/cloudsync/data
+CLOUDSYNC_TLS_DATA_DIR=/srv/cloudsync/tls-data
+CLOUDSYNC_TLS_CONFIG_DIR=/srv/cloudsync/tls-config

@@ -1,0 +1,19 @@
+{
+	admin off
+	http_port 8080
+	https_port 8443
+}
+
+{$CLOUDSYNC_HOSTNAME} {
+	header Strict-Transport-Security "max-age=31536000"
+	@protocol path /v1/*
+	handle @protocol {
+		request_body {
+			max_size 2MB
+		}
+		reverse_proxy cloudsync:8080
+	}
+	handle {
+		respond 404
+	}
+}

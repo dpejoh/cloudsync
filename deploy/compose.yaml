@@ -1,0 +1,69 @@
+name: cloudsync
+
+services:
+  cloudsync:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: cloudsync-local:0.1.0
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    environment:
+      CLOUDSYNC_TRUST_PROXY: "1"
+    volumes:
+      - type: bind
+        source: ${CLOUDSYNC_DATA_DIR:?Set CLOUDSYNC_DATA_DIR}
+        target: /data
+        bind:
+          create_host_path: false
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz').then(r=>{process.exitCode=r.status===204?0:1}).catch(()=>{process.exitCode=1})"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  https:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment:
+      CLOUDSYNC_HOSTNAME: ${CLOUDSYNC_HOSTNAME:?Set CLOUDSYNC_HOSTNAME}
+    ports:
+      - "80:8080"
+      - "443:8443"
+    volumes:
+      - type: bind
+        source: ./Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CLOUDSYNC_TLS_DATA_DIR:?Set CLOUDSYNC_TLS_DATA_DIR}
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CLOUDSYNC_TLS_CONFIG_DIR:?Set CLOUDSYNC_TLS_CONFIG_DIR}
+        target: /config
+        bind:
+          create_host_path: false
+    networks: [edge, backend]
+    depends_on:
+      cloudsync:
+        condition: service_healthy
+
+networks:
+  backend:
+    internal: true
+  edge: {}
