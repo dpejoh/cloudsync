@@ -1,0 +1,41 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { fixtureFactory } from "./fixtures/load.ts";
+import type { OpenOperator } from "./fixtures/operator.ts";
+import { FakeClock } from "./fixtures/protocol.ts";
+
+test("operator backup and clean-instance restore preserve ciphertext, history and newer device edits", async (t) => {
+  const openOperator = await fixtureFactory<OpenOperator>("CLOUDSYNC_OPERATOR_FIXTURE", "openOperator", "tests/fixtures/reference-client.ts");
+  const fixture = await openOperator({ clock: new FakeClock() });
+  t.after(() => fixture.close());
+  const device = await fixture.addInitialDevice();
+  const path = "recovery.md";
+  const text = new TextEncoder();
+  await device.write(path, text.encode("retained version"));
+  await device.sync();
+  await device.write(path, text.encode("backed-up head"));
+  await device.sync();
+  const recoveryKit = await fixture.exportIndependentRecoveryKit();
+  const archive = await fixture.stopAndBackUp();
+  const verified = await fixture.verifyBackup(archive);
+  assert.ok(verified.fileVersions.length >= 2);
+  assert.ok(Object.keys(verified.ciphertextDigestById).length >= 2);
+  await fixture.restartOriginalService();
+  await device.write(path, text.encode("after backup"));
+  await device.sync();
+  await device.write(path, text.encode("uncommitted edit after backup"));
+
+  await fixture.restoreIntoCleanInstance(archive);
+  assert.deepEqual(await fixture.verifyRestoredInstance(), verified);
+  const fresh = await fixture.enrollOnRestore(recoveryKit);
+  await fresh.sync();
+  assert.deepEqual((await fresh.files()).find((entry) => entry.path === path)?.bytes, text.encode("backed-up head"));
+  const prior = await device.checkpoint();
+  assert.ok(prior && prior.revision > verified.vaultRevision);
+  await device.sync().catch(() => {});
+  assert.deepEqual(await device.checkpoint(), prior);
+  await device.confirmRecovery();
+  await device.sync();
+  assert.ok((await device.files()).some(({ bytes }) => Buffer.from(bytes).equals(text.encode("uncommitted edit after backup"))));
+  assert.notEqual((await device.checkpoint())?.generation, prior.generation);
+});
