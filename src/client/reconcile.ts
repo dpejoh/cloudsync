@@ -1,0 +1,521 @@
+import { canonicalCommit, isId, parseCommitRequest } from "../protocol/validation.ts";
+import type { ChangePage, VaultLimits, VersionDescriptor } from "../protocol/v1.ts";
+import { ApiError, VaultApi } from "./api.ts";
+import { IncomingApply } from "./apply.ts";
+import type { ApplyPoint } from "./apply.ts";
+import { IntegrityError, VaultCrypto, contentDigest } from "./crypto.ts";
+import type { OperationInput } from "./crypto.ts";
+import { DurableJournal, report } from "./journal.ts";
+import type { Bytes, FileIntent, Head, JournalState, PendingIncoming, PendingSnapshot } from "./journal.ts";
+import { PortablePaths, foldPath, pathsOverlap } from "./paths.ts";
+import { observeFile } from "./vault.ts";
+import type { LocalVault } from "./vault.ts";
+
+class Paused extends Error {}
+
+interface Candidate {
+  fileId: string;
+  path: string;
+  localPath: string;
+  bytes: Bytes | null;
+  digest: string | null;
+  input: { kind: "create" } | { kind: "update" } | { kind: "delete" } | { kind: "rename" } | { kind: "restore"; fromRevision: number };
+  head?: Head;
+  intentId?: string;
+}
+
+interface LocalName { localPath: string; path: string; key: string }
+
+export interface ReconcilerOptions {
+  api: VaultApi;
+  crypto: VaultCrypto;
+  journal: DurableJournal;
+  vault: LocalVault;
+  paths: PortablePaths;
+  now?: () => number;
+  pageSize?: number;
+  interrupt?: (point: ApplyPoint) => void;
+}
+
+type LocalIntent = { kind: "delete"; path: string } | { kind: "rename"; path: string; destination: string }
+  | { kind: "restore"; path: string; fromRevision: number };
+
+export class Reconciler {
+  readonly #options: ReconcilerOptions;
+  #tail: Promise<void> = Promise.resolve();
+
+  constructor(options: ReconcilerOptions) {
+    this.#options = options;
+  }
+
+  #queue<T>(operation: () => Promise<T>): Promise<T> {
+    const task = this.#tail.then(operation);
+    this.#tail = task.then(() => {}, () => {});
+    return task;
+  }
+
+  observe(intent: LocalIntent): Promise<void> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      const source = this.#options.paths.inspect(intent.path);
+      if (source.kind !== "included") return;
+      if (intent.kind === "delete" && await this.#options.vault.read(intent.path) !== null) return;
+      const chained = state.intents.find((record) => record.kind === "rename" && record.destination === intent.path);
+      const matched = Object.entries(state.heads).filter(([, head]) => (intent.kind === "restore" || head.digest !== null) && head.localPath === intent.path)
+        .sort(([, left], [, right]) => right.revision - left.revision)[0];
+      const fileId = chained?.fileId ?? matched?.[0];
+      const head = fileId === undefined ? undefined : state.heads[fileId];
+      if (fileId === undefined || !head) return;
+      this.#addIntent(state, { ...intent, path: head.path, fileId, revision: chained?.revision ?? head.revision, id: crypto.randomUUID() });
+      await this.#save(state);
+    });
+  }
+
+  restoreFile(fileId: string, fromRevision: number, destination?: string): Promise<void> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      const head = isId(fileId) ? state.heads[fileId] : undefined;
+      if (!head || !Number.isSafeInteger(fromRevision) || fromRevision <= 0 || fromRevision > head.revision) throw new Error("Unknown retained file version");
+      if (destination !== undefined && this.#options.paths.inspect(destination).kind !== "included") throw new Error("Invalid restore path");
+      this.#addIntent(state, { kind: "restore", path: head.path, fileId, revision: head.revision, id: crypto.randomUUID(),
+        fromRevision, ...(destination === undefined ? {} : { destination }) });
+      await this.#save(state);
+    });
+  }
+
+  #addIntent(state: JournalState, intent: FileIntent): void {
+    state.intents = state.intents.filter(({ fileId }) => fileId !== intent.fileId);
+    state.intents.push(intent);
+  }
+
+  confirmRecovery(): Promise<void> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      if (state.recoveryRequested === null) throw new Error("No recovered generation awaits confirmation");
+      state.recoveryApproved = state.recoveryRequested;
+      await this.#save(state);
+    });
+  }
+
+  sync(): Promise<void> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      state.issueList = state.issueList.filter(({ kind }) => !["unavailable", "integrity", "rollback", "recovery"].includes(kind));
+      try {
+        await this.#resumeIncoming(state);
+        const limits = await this.#options.api.limits();
+        await this.#catchUp(state, limits, true);
+        for (let attempts = 0;;) {
+          const candidate = await this.#candidate(state, limits);
+          if (candidate === null) break;
+          await this.#stageOutgoing(state, candidate, limits);
+          const result = await this.#sendOutgoing(state);
+          attempts = result ? 0 : attempts + 1;
+          await this.#catchUp(state, limits);
+          if (!result && attempts >= 4) throw new Error("Repeated vault revision conflicts");
+        }
+        await this.#save(state);
+      } catch (error) {
+        if (!(error instanceof Paused)) report(state, error instanceof IntegrityError ? "integrity" : "unavailable");
+        await this.#save(state);
+        throw error;
+      }
+    });
+  }
+
+  #save(state: JournalState): Promise<void> {
+    return this.#options.journal.save(state);
+  }
+
+  #pageSize(limits: VaultLimits): number {
+    return Math.min(this.#options.pageSize ?? limits.maxPageSize, limits.maxPageSize);
+  }
+
+  #checkGeneration(state: JournalState, generation: string): boolean {
+    if (state.checkpoint === null || state.checkpoint.generation === generation) return false;
+    if (state.recoveryApproved !== generation) {
+      state.recoveryRequested = generation;
+      report(state, "recovery");
+      throw new Paused("Vault generation changed and recovery must be confirmed");
+    }
+    return true;
+  }
+
+  #checkRevision(state: JournalState, generation: string, revision: number): void {
+    if (state.checkpoint?.generation === generation && revision < state.checkpoint.revision) {
+      report(state, "rollback");
+      throw new Paused("Vault revision is older than the known checkpoint");
+    }
+  }
+
+  async #catchUp(state: JournalState, limits: VaultLimits, retryOutgoing = false): Promise<void> {
+    if (state.snapshot) await this.#snapshot(state, limits);
+    for (;;) {
+      let page: ChangePage;
+      try {
+        page = await this.#options.api.changes({ afterRevision: state.checkpoint?.revision ?? 0, limit: this.#pageSize(limits) });
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== "cursor_expired" || !error.snapshotCursor) throw error;
+        await this.#newSnapshot(state, error.snapshotCursor, limits);
+        continue;
+      }
+      if (this.#checkGeneration(state, page.generation)) {
+        await this.#newSnapshot(state, null, limits);
+        continue;
+      }
+      this.#checkRevision(state, page.generation, page.upperRevision);
+      if (state.checkpoint === null) {
+        state.checkpoint = { generation: page.generation, revision: 0 };
+        await this.#save(state);
+      }
+      if (retryOutgoing && state.outgoing !== null) {
+        retryOutgoing = false;
+        await this.#sendOutgoing(state);
+        continue;
+      }
+      const upper = page.upperRevision;
+      const generation = page.generation;
+      for (;;) {
+        for (const change of page.changes) await this.#acceptChange(state, change, generation, "change", false);
+        if (page.nextCursor === null) {
+          if (state.checkpoint.revision !== upper) throw new IntegrityError("Change traversal ended before its upper revision");
+          return;
+        }
+        try {
+          page = await this.#options.api.changes({ cursor: page.nextCursor });
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.code !== "cursor_expired" || !error.snapshotCursor) throw error;
+          await this.#newSnapshot(state, error.snapshotCursor, limits);
+          break;
+        }
+        if (page.upperRevision !== upper || page.generation !== generation) throw new IntegrityError("Change traversal changed its bound or generation");
+      }
+    }
+  }
+
+  async #newSnapshot(state: JournalState, cursor: string | null, limits: VaultLimits): Promise<void> {
+    state.snapshot = { cursor, identity: null, generation: null, revision: null, namespaceRevision: null, entries: [],
+      nextIndex: 0, downloaded: false, recovery: false };
+    await this.#save(state);
+    await this.#snapshot(state, limits);
+  }
+
+  async #snapshot(state: JournalState, limits: VaultLimits): Promise<void> {
+    const snapshot = state.snapshot;
+    if (snapshot === null) return;
+    while (!snapshot.downloaded) {
+      let page;
+      try {
+        page = await this.#options.api.snapshot(snapshot.cursor, snapshot.identity === null ? this.#pageSize(limits) : undefined);
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== "cursor_expired") throw error;
+        state.snapshot = null;
+        await this.#save(state);
+        return;
+      }
+      const recovery = this.#checkGeneration(state, page.generation);
+      this.#checkRevision(state, page.generation, page.revision);
+      if (snapshot.identity !== null && (page.snapshotId !== snapshot.identity || page.generation !== snapshot.generation ||
+        page.revision !== snapshot.revision || page.namespaceRevision !== snapshot.namespaceRevision)) {
+        throw new IntegrityError("Snapshot changed during pagination");
+      }
+      const known = new Set(snapshot.entries.map(({ fileId }) => fileId));
+      const revisions = new Set(snapshot.entries.map(({ revision }) => revision));
+      for (const version of page.files) {
+        if (known.has(version.fileId) || revisions.has(version.revision)) throw new IntegrityError("Snapshot repeated a file identity or revision");
+        await this.#options.crypto.authenticate(version);
+        known.add(version.fileId);
+        revisions.add(version.revision);
+      }
+      snapshot.recovery = recovery;
+      snapshot.identity = page.snapshotId;
+      snapshot.generation = page.generation;
+      snapshot.revision = page.revision;
+      snapshot.namespaceRevision = page.namespaceRevision;
+      snapshot.entries.push(...page.files);
+      snapshot.cursor = page.nextCursor;
+      snapshot.downloaded = page.nextCursor === null;
+      if (snapshot.downloaded) snapshot.entries.sort((left, right) => left.revision - right.revision);
+      await this.#save(state);
+    }
+    try {
+      await this.#applySnapshot(state, snapshot);
+    } catch (error) {
+      if (state.incoming === null && error instanceof ApiError && error.code === "not_found") {
+        state.snapshot = null;
+        await this.#save(state);
+      }
+      throw error;
+    }
+  }
+
+  async #applySnapshot(state: JournalState, snapshot: PendingSnapshot): Promise<void> {
+    if (snapshot.generation === null || snapshot.revision === null || snapshot.namespaceRevision === null) throw new IntegrityError("Incomplete snapshot state");
+    while (snapshot.nextIndex < snapshot.entries.length) {
+      const version = snapshot.entries[snapshot.nextIndex];
+      if (!version) throw new IntegrityError("Missing snapshot entry");
+      await this.#acceptChange(state, version, snapshot.generation, "snapshot", snapshot.recovery);
+    }
+    const identified = new Set(snapshot.entries.map(({ fileId }) => fileId));
+    for (const [fileId, head] of Object.entries(state.heads)) {
+      if (identified.has(fileId)) continue;
+      if (head.digest !== null && !state.protectedFiles.includes(head.localPath)) state.protectedFiles.push(head.localPath);
+      delete state.heads[fileId];
+    }
+    if (snapshot.recovery) {
+      state.outgoing = null;
+      state.receipts = {};
+      state.intents = [];
+    }
+    state.namespaceRevision = snapshot.namespaceRevision;
+    state.checkpoint = { generation: snapshot.generation, revision: snapshot.revision };
+    state.snapshot = null;
+    state.recoveryApproved = null;
+    state.recoveryRequested = null;
+    await this.#save(state);
+  }
+
+  async #acceptChange(state: JournalState, version: VersionDescriptor, generation: string,
+    mode: PendingIncoming["mode"], recovery: boolean): Promise<void> {
+    const previous = state.heads[version.fileId];
+    const authenticated = await this.#options.crypto.authenticate(version);
+    if (mode === "change") {
+      if (!state.checkpoint || version.revision !== state.checkpoint.revision + 1 || version.expectedFileRevision !== (previous?.revision ?? null)) {
+        throw new IntegrityError("Change does not extend the recorded file and vault base");
+      }
+      const namespaceChange = version.kind === "create" || version.kind === "rename" || version.kind === "delete" ||
+        (version.kind === "restore" && (previous?.digest === null || previous?.path !== authenticated.path));
+      if (version.kind === "update" && (previous?.digest === null || previous?.path !== authenticated.path)) throw new IntegrityError("Content-only update changed a path");
+      if (version.expectedNamespaceRevision !== (namespaceChange ? state.namespaceRevision : undefined) ||
+          version.namespaceRevision !== state.namespaceRevision + Number(namespaceChange)) throw new IntegrityError("Change does not extend the recorded namespace base");
+    } else if (!recovery && previous && (version.revision < previous.revision ||
+        (version.revision === previous.revision && version.versionId !== previous.versionId))) {
+      throw new IntegrityError("Snapshot rolled back a known file head");
+    }
+    const receipt = state.receipts[version.operationId];
+    if (receipt && receipt.generation === generation && receipt.revision === version.revision && receipt.versionId === version.versionId && receipt.path === authenticated.path) {
+      state.heads[version.fileId] = { path: receipt.path, localPath: receipt.localPath, digest: receipt.digest,
+        versionId: version.versionId, revision: version.revision, held: false };
+      delete state.receipts[version.operationId];
+      this.#advance(state, version, generation, mode);
+      await this.#save(state);
+      return;
+    }
+    if (mode === "snapshot" && !recovery && previous?.versionId === version.versionId) {
+      this.#advance(state, version, generation, mode);
+      await this.#save(state);
+      return;
+    }
+    const bytes = await this.#download(version, authenticated);
+    state.incoming = { bytes, version, generation, path: authenticated.path, digest: bytes === null ? null : await contentDigest(bytes),
+      mode, recovery, previousBytes: [], conflicts: [], resolution: null };
+    await this.#save(state);
+    this.#options.interrupt?.("after_staging");
+    await this.#resumeIncoming(state);
+  }
+
+  #download(version: VersionDescriptor, authenticated: Awaited<ReturnType<VaultCrypto["authenticate"]>>): Promise<Bytes | null> {
+    return authenticated.download((id) => {
+      const reference = version.blobs.find((candidate) => candidate.id === id);
+      if (!reference) throw new IntegrityError("Missing authenticated chunk reference");
+      return this.#options.api.download(id, reference.ciphertextBytes);
+    });
+  }
+
+  async #resumeIncoming(state: JournalState): Promise<void> {
+    const entry = state.incoming;
+    if (!entry) return;
+    const restored = await this.#options.crypto.authenticate(entry.version);
+    if (restored.path !== entry.path || restored.plaintextBytes !== (entry.bytes?.length ?? 0) ||
+      (entry.bytes === null) !== (entry.version.kind === "delete") || (entry.bytes === null ? null : await contentDigest(entry.bytes)) !== entry.digest) {
+      throw new IntegrityError("Staged incoming journal data is inconsistent");
+    }
+    if (entry.resolution === null) {
+      const apply = new IncomingApply(this.#options.vault, state, () => this.#save(state), (point) => this.#options.interrupt?.(point));
+      entry.resolution = await apply.apply(entry);
+      await this.#save(state);
+    }
+    this.#options.interrupt?.("before_checkpoint");
+    state.heads[entry.version.fileId] = entry.resolution;
+    this.#advance(state, entry.version, entry.generation, entry.mode);
+    state.incoming = null;
+    await this.#save(state);
+  }
+
+  #advance(state: JournalState, version: VersionDescriptor, generation: string, mode: PendingIncoming["mode"]): void {
+    if (mode === "snapshot") {
+      if (!state.snapshot) throw new IntegrityError("Missing snapshot checkpoint context");
+      state.snapshot.nextIndex++;
+    } else {
+      state.checkpoint = { generation, revision: version.revision };
+      state.namespaceRevision = version.namespaceRevision;
+    }
+  }
+
+  async #localNames(state: JournalState): Promise<Map<string, LocalName>> {
+    const groups = new Map<string, LocalName[]>();
+    for (const localPath of await this.#options.vault.list()) {
+      const portable = this.#options.paths.inspect(localPath);
+      if (portable.kind === "invalid") report(state, "unsupported", [localPath]);
+      if (portable.kind !== "included") continue;
+      const entry = { localPath, path: portable.path, key: portable.key };
+      const group = groups.get(entry.key);
+      if (group) group.push(entry);
+      else groups.set(entry.key, [entry]);
+    }
+    const collided = new Set<string>();
+    for (const [key, group] of groups) {
+      if (group.length > 1) {
+        collided.add(key);
+        report(state, "collision", group.map(({ localPath }) => localPath));
+      }
+      for (let slash = key.lastIndexOf("/"); slash !== -1; slash = key.lastIndexOf("/", slash - 1)) {
+        const parent = key.slice(0, slash);
+        const parentGroup = groups.get(parent);
+        if (!parentGroup) continue;
+        collided.add(key);
+        collided.add(parent);
+        report(state, "collision", [...group, ...parentGroup].map(({ localPath }) => localPath));
+      }
+    }
+    return new Map(Array.from(groups).filter(([key]) => !collided.has(key)).map(([, group]) => [group[0]!.localPath, group[0]!]));
+  }
+
+  #clashes(state: JournalState, path: string, targetFileId?: string): string[] {
+    return Object.entries(state.heads).filter(([fileId, head]) => fileId !== targetFileId && head.digest !== null && pathsOverlap(foldPath(path), foldPath(head.path)))
+      .map(([, head]) => head.path);
+  }
+
+  async #candidate(state: JournalState, limits: VaultLimits): Promise<Candidate | null> {
+    if (!state.checkpoint) throw new IntegrityError("Outbound work requires a verified vault checkpoint");
+    const names = await this.#localNames(state);
+    for (const intent of state.intents) {
+      const result = await this.#candidateFromIntent(state, names, intent, limits);
+      if (result) return result;
+      state.intents = state.intents.filter(({ id }) => id !== intent.id);
+    }
+    for (const { localPath, path, key } of names.values()) {
+      if (state.protectedFiles.includes(localPath)) continue;
+      const entry = Object.entries(state.heads).find(([, head]) => head.digest !== null && foldPath(head.path) === key);
+      const head = entry?.[1];
+      if (head?.held) continue;
+      if (head && (head.path !== path || head.localPath !== localPath)) {
+        report(state, "collision", [localPath, head.localPath]);
+        continue;
+      }
+      const clashes = this.#clashes(state, path, entry?.[0]);
+      if (clashes.length > 0) {
+        report(state, "collision", [localPath, ...clashes]);
+        continue;
+      }
+      const observed = await observeFile(this.#options.vault, localPath);
+      if (!observed || observed.digest === head?.digest) continue;
+      if (observed.bytes.byteLength > limits.maxPlaintextFileBytes) {
+        report(state, "unsupported", [localPath]);
+        continue;
+      }
+      return { ...observed, path, localPath, fileId: entry?.[0] ?? crypto.randomUUID(),
+        ...(head === undefined ? { input: { kind: "create" } } : { input: { kind: "update" }, head }) };
+    }
+    return null;
+  }
+
+  async #candidateFromIntent(state: JournalState, names: Map<string, LocalName>, intent: FileIntent, limits: VaultLimits): Promise<Candidate | null> {
+    const head = state.heads[intent.fileId];
+    if (!head || head.revision !== intent.revision || (intent.kind !== "restore" && (head.digest === null || head.held))) return null;
+    const context = { head, fileId: intent.fileId, intentId: intent.id, path: head.path, localPath: head.localPath };
+    if (intent.kind === "delete") return { ...context, input: { kind: "delete" }, bytes: null, digest: null };
+    if (intent.kind === "restore") {
+      const target = this.#options.paths.inspect(intent.destination ?? head.path);
+      if (target.kind !== "included") return null;
+      const clashes = this.#clashes(state, target.path, intent.fileId);
+      if (clashes.length > 0) {
+        report(state, "collision", [target.path, ...clashes]);
+        return null;
+      }
+      let cursor: string | null = null;
+      do {
+        const page = await this.#options.api.versions(intent.fileId, cursor);
+        if (page.generation !== state.checkpoint?.generation) throw new IntegrityError("Version history has a different generation");
+        if (page.versions.some(({ fileId }) => fileId !== intent.fileId)) throw new IntegrityError("Version history contains an unrelated file");
+        const original = page.versions.find(({ revision }) => revision === intent.fromRevision);
+        if (original) {
+          const authenticated = await this.#options.crypto.authenticate(original);
+          const bytes = await this.#download(original, authenticated);
+          if (bytes === null) return null;
+          return { ...context, path: target.path, localPath: target.path === head.path ? head.localPath : target.path,
+            input: { kind: "restore", fromRevision: original.revision }, bytes, digest: await contentDigest(bytes) };
+        }
+        cursor = page.nextCursor;
+      } while (cursor !== null);
+      report(state, "unavailable", [head.localPath]);
+      return null;
+    }
+    const destination = names.get(intent.destination);
+    if (!destination) return null;
+    const clashes = this.#clashes(state, destination.path, intent.fileId);
+    if (clashes.length > 0) {
+      report(state, "collision", [destination.localPath, ...clashes]);
+      return null;
+    }
+    const observation = await observeFile(this.#options.vault, destination.localPath);
+    if (!observation) return null;
+    if (observation.bytes.byteLength > limits.maxPlaintextFileBytes) {
+      report(state, "unsupported", [destination.localPath]);
+      return null;
+    }
+    return { ...context, path: destination.path, localPath: destination.localPath, input: { kind: "rename" }, bytes: observation.bytes, digest: observation.digest };
+  }
+
+  async #stageOutgoing(state: JournalState, candidate: Candidate, limits: VaultLimits): Promise<void> {
+    if (!state.checkpoint || state.outgoing) throw new IntegrityError("Outgoing work cannot replace a pending operation");
+    const fields = { fileId: candidate.fileId, versionId: crypto.randomUUID(), operationId: crypto.randomUUID(), issuedAtMs: (this.#options.now ?? Date.now)() };
+    const expectedNamespaceRevision = state.namespaceRevision;
+    const expectedFileRevision = candidate.head?.revision ?? null;
+    let input: OperationInput;
+    if (candidate.input.kind === "create") input = { ...fields, kind: "create", expectedFileRevision: null, expectedNamespaceRevision };
+    else {
+      if (expectedFileRevision === null) throw new IntegrityError("A file mutation requires a verified file base");
+      const verified = { ...fields, expectedFileRevision };
+      switch (candidate.input.kind) {
+        case "update": input = { ...verified, kind: "update" }; break;
+        case "delete": input = { ...verified, kind: "delete", expectedNamespaceRevision }; break;
+        case "rename": input = { ...verified, kind: "rename", expectedNamespaceRevision }; break;
+        case "restore": input = { ...verified, kind: "restore", restoredFromRevision: candidate.input.fromRevision,
+          ...(candidate.head?.digest === null || candidate.head?.path !== candidate.path ? { expectedNamespaceRevision } : {}) }; break;
+      }
+    }
+    const sealed = await this.#options.crypto.seal(input, candidate.path, candidate.bytes, limits);
+    state.outgoing = { ...sealed, generation: state.checkpoint.generation, path: candidate.path, localPath: candidate.localPath,
+      digest: candidate.digest, ...(candidate.intentId === undefined ? {} : { intentId: candidate.intentId }) };
+    await this.#save(state);
+  }
+
+  async #sendOutgoing(state: JournalState): Promise<boolean> {
+    const work = state.outgoing;
+    if (!work) return true;
+    if (work.generation !== state.checkpoint?.generation) throw new IntegrityError("Outgoing work belongs to a different generation");
+    let result;
+    try {
+      for (const { id, bytes } of work.chunks) await this.#options.api.upload(id, bytes);
+      result = await this.#options.api.commit(work.request);
+    } catch (error) {
+      if (!(error instanceof ApiError) || !["revision_conflict", "name_conflict", "stale_operation"].includes(error.code)) throw error;
+      state.outgoing = null;
+      await this.#save(state);
+      return false;
+    }
+    const { revision, namespaceRevision: _namespace, committedAtMs: _committedAt, ...commit } = result.version;
+    if (result.generation !== work.generation || canonicalCommit(parseCommitRequest(commit)) !== canonicalCommit(work.request)) {
+      throw new IntegrityError("Commit outcome does not match the pending request");
+    }
+    if (work.request.kind !== "restore" && revision > state.checkpoint.revision) {
+      state.receipts[work.request.operationId] = { versionId: work.request.versionId, fileId: work.request.fileId, revision,
+        generation: result.generation, path: work.path, localPath: work.localPath, digest: work.digest };
+    }
+    if (work.intentId !== undefined) state.intents = state.intents.filter(({ id }) => id !== work.intentId);
+    state.outgoing = null;
+    await this.#save(state);
+    return true;
+  }
+}
