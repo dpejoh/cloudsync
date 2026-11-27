@@ -26,6 +26,28 @@ interface Candidate {
 
 interface LocalName { localPath: string; path: string; key: string }
 
+interface CachedStat {
+  size: number;
+  mtimeMs: number;
+  digest: string;
+}
+
+interface HeadIndex {
+  byKey: Map<string, { fileId: string; head: Head }>;
+  ancestors: Set<string>;
+}
+
+export interface SyncOptions {
+  fullScan?: boolean;
+}
+
+export interface MissingLocalFile {
+  fileId: string;
+  path: string;
+  localPath: string;
+  revision: number;
+}
+
 export interface ReconcilerOptions {
   api: VaultApi;
   crypto: VaultCrypto;
@@ -40,12 +62,31 @@ export interface ReconcilerOptions {
 type LocalIntent = { kind: "delete"; path: string } | { kind: "rename"; path: string; destination: string }
   | { kind: "restore"; path: string; fromRevision: number };
 
+function ancestorPrefixes(key: string): string[] {
+  const prefixes: string[] = [];
+  for (let slash = key.lastIndexOf("/"); slash !== -1; slash = key.lastIndexOf("/", slash - 1)) {
+    prefixes.push(key.slice(0, slash));
+  }
+  return prefixes;
+}
+
 export class Reconciler {
   readonly #options: ReconcilerOptions;
+  readonly #statCache = new Map<string, CachedStat>();
+  readonly #dirty = new Set<string>();
   #tail: Promise<void> = Promise.resolve();
 
   constructor(options: ReconcilerOptions) {
     this.#options = options;
+  }
+
+  idle(): Promise<void> {
+    return this.#tail;
+  }
+
+  markDirty(path: string): void {
+    this.#statCache.delete(path);
+    this.#dirty.add(path);
   }
 
   #queue<T>(operation: () => Promise<T>): Promise<T> {
@@ -55,11 +96,14 @@ export class Reconciler {
   }
 
   observe(intent: LocalIntent): Promise<void> {
+    this.markDirty(intent.path);
+    if (intent.kind === "rename") this.markDirty(intent.destination);
     return this.#queue(async () => {
       const state = await this.#options.journal.read();
       const source = this.#options.paths.inspect(intent.path);
       if (source.kind !== "included") return;
-      if (intent.kind === "delete" && await this.#options.vault.read(intent.path) !== null) return;
+      if (intent.kind === "delete" && (this.#options.vault.size ? await this.#options.vault.size(intent.path) !== null :
+        await this.#options.vault.read(intent.path) !== null)) return;
       const chained = state.intents.find((record) => record.kind === "rename" && record.destination === intent.path);
       const matched = Object.entries(state.heads).filter(([, head]) => (intent.kind === "restore" || head.digest !== null) && head.localPath === intent.path)
         .sort(([, left], [, right]) => right.revision - left.revision)[0];
@@ -83,6 +127,70 @@ export class Reconciler {
     });
   }
 
+  dismissIssues(): Promise<void> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      state.issueList = state.issueList.filter(({ kind }) => !["conflict", "collision", "unsupported"].includes(kind));
+      const kept: string[] = [];
+      for (const path of state.protectedFiles) {
+        const exists = this.#options.vault.size
+          ? await this.#options.vault.size(path) !== null
+          : await this.#options.vault.read(path) !== null;
+        if (exists) kept.push(path);
+      }
+      state.protectedFiles = kept;
+      await this.#save(state);
+    });
+  }
+
+  resumeHeldFile(fileId: string): Promise<void> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      const head = isId(fileId) ? state.heads[fileId] : undefined;
+      if (!head || !head.held) return;
+      head.held = false;
+      state.protectedFiles = state.protectedFiles.filter((path) => path !== head.localPath);
+      this.markDirty(head.localPath);
+      await this.#save(state);
+    });
+  }
+
+  missingLocalFiles(): Promise<MissingLocalFile[]> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      const present = new Set(await this.#options.vault.list());
+      const intentIds = new Set(state.intents.map(({ fileId }) => fileId));
+      const missing: MissingLocalFile[] = [];
+      for (const [fileId, head] of Object.entries(state.heads)) {
+        if (head.digest === null || head.held || intentIds.has(fileId) || present.has(head.localPath)) continue;
+        const exists = this.#options.vault.size
+          ? await this.#options.vault.size(head.localPath) !== null
+          : await this.#options.vault.read(head.localPath) !== null;
+        if (!exists) missing.push({ fileId, path: head.path, localPath: head.localPath, revision: head.revision });
+      }
+      return missing.sort((left, right) => left.path.localeCompare(right.path));
+    });
+  }
+
+  redownloadFile(fileId: string): Promise<void> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      const head = isId(fileId) ? state.heads[fileId] : undefined;
+      if (!head || head.digest === null) throw new Error("Unknown synced file");
+      const page = await this.#options.api.versions(fileId, null);
+      if (page.generation !== state.checkpoint?.generation) throw new IntegrityError("Version history has a different generation");
+      const current = page.versions.find(({ revision }) => revision === head.revision);
+      if (!current || current.fileId !== fileId || current.kind === "delete") throw new Error("Current file version is unavailable");
+      const authenticated = await this.#options.crypto.authenticate(current);
+      const bytes = await this.#download(current, authenticated);
+      if (bytes === null) throw new Error("Current file version has no content");
+      const result = await this.#options.vault.createExclusive(head.localPath, bytes);
+      if (result === "changed") throw new Error("The local file already exists");
+      if (result === "unsupported") throw new Error("Host cannot restore this file path");
+      this.markDirty(head.localPath);
+    });
+  }
+
   #addIntent(state: JournalState, intent: FileIntent): void {
     state.intents = state.intents.filter(({ fileId }) => fileId !== intent.fileId);
     state.intents.push(intent);
@@ -97,7 +205,8 @@ export class Reconciler {
     });
   }
 
-  sync(): Promise<void> {
+  sync(options: SyncOptions = {}): Promise<void> {
+    const fullScan = options.fullScan ?? true;
     return this.#queue(async () => {
       const state = await this.#options.journal.read();
       state.issueList = state.issueList.filter(({ kind }) => !["unavailable", "integrity", "rollback", "recovery"].includes(kind));
@@ -105,13 +214,17 @@ export class Reconciler {
         await this.#resumeIncoming(state);
         const limits = await this.#options.api.limits();
         await this.#catchUp(state, limits, true);
+        const checked = new Set<string>();
         for (let attempts = 0;;) {
-          const candidate = await this.#candidate(state, limits);
+          const candidate = await this.#candidate(state, limits, checked, fullScan);
           if (candidate === null) break;
           await this.#stageOutgoing(state, candidate, limits);
           const result = await this.#sendOutgoing(state);
           attempts = result ? 0 : attempts + 1;
+          const before = state.checkpoint?.revision ?? -1;
           await this.#catchUp(state, limits);
+          if (result) checked.add(candidate.localPath);
+          if (!result || (state.checkpoint?.revision ?? -1) !== before + (result ? 1 : 0)) checked.clear();
           if (!result && attempts >= 4) throw new Error("Repeated vault revision conflicts");
         }
         await this.#save(state);
@@ -330,6 +443,7 @@ export class Reconciler {
       (entry.bytes === null) !== (entry.version.kind === "delete") || (entry.bytes === null ? null : await contentDigest(entry.bytes)) !== entry.digest) {
       throw new IntegrityError("Staged incoming journal data is inconsistent");
     }
+    const previousLocalPath = state.heads[entry.version.fileId]?.localPath;
     if (entry.resolution === null) {
       const apply = new IncomingApply(this.#options.vault, state, () => this.#save(state), (point) => this.#options.interrupt?.(point));
       entry.resolution = await apply.apply(entry);
@@ -337,6 +451,9 @@ export class Reconciler {
     }
     this.#options.interrupt?.("before_checkpoint");
     state.heads[entry.version.fileId] = entry.resolution;
+    this.markDirty(entry.path);
+    this.markDirty(entry.resolution.localPath);
+    if (previousLocalPath !== undefined) this.markDirty(previousLocalPath);
     this.#advance(state, entry.version, entry.generation, entry.mode);
     state.incoming = null;
     await this.#save(state);
@@ -369,8 +486,7 @@ export class Reconciler {
         collided.add(key);
         report(state, "collision", group.map(({ localPath }) => localPath));
       }
-      for (let slash = key.lastIndexOf("/"); slash !== -1; slash = key.lastIndexOf("/", slash - 1)) {
-        const parent = key.slice(0, slash);
+      for (const parent of ancestorPrefixes(key)) {
         const parentGroup = groups.get(parent);
         if (!parentGroup) continue;
         collided.add(key);
@@ -381,46 +497,112 @@ export class Reconciler {
     return new Map(Array.from(groups).filter(([key]) => !collided.has(key)).map(([, group]) => [group[0]!.localPath, group[0]!]));
   }
 
-  #clashes(state: JournalState, path: string, targetFileId?: string): string[] {
-    return Object.entries(state.heads).filter(([fileId, head]) => fileId !== targetFileId && head.digest !== null && pathsOverlap(foldPath(path), foldPath(head.path)))
+  #indexHeads(state: JournalState): HeadIndex {
+    const byKey = new Map<string, { fileId: string; head: Head }>();
+    const ancestors = new Set<string>();
+    for (const [fileId, head] of Object.entries(state.heads)) {
+      if (head.digest === null) continue;
+      const key = foldPath(head.path);
+      byKey.set(key, { fileId, head });
+      for (const prefix of ancestorPrefixes(key)) ancestors.add(prefix);
+    }
+    return { byKey, ancestors };
+  }
+
+  #clashes(state: JournalState, path: string, targetFileId: string | undefined, index?: HeadIndex): string[] {
+    const key = foldPath(path);
+    if (index) {
+      const hits: string[] = [];
+      const exact = index.byKey.get(key);
+      if (exact && exact.fileId !== targetFileId) hits.push(exact.head.path);
+      for (const prefix of ancestorPrefixes(key)) {
+        const ancestor = index.byKey.get(prefix);
+        if (ancestor && ancestor.fileId !== targetFileId) hits.push(ancestor.head.path);
+      }
+      if (!index.ancestors.has(key)) return hits;
+    }
+    return Object.entries(state.heads).filter(([fileId, head]) => fileId !== targetFileId && head.digest !== null && pathsOverlap(key, foldPath(head.path)))
       .map(([, head]) => head.path);
   }
 
-  async #candidate(state: JournalState, limits: VaultLimits): Promise<Candidate | null> {
+  async #candidate(state: JournalState, limits: VaultLimits, checked: Set<string>, fullScan: boolean): Promise<Candidate | null> {
     if (!state.checkpoint) throw new IntegrityError("Outbound work requires a verified vault checkpoint");
     const names = await this.#localNames(state);
+    const index = this.#indexHeads(state);
     for (const intent of state.intents) {
-      const result = await this.#candidateFromIntent(state, names, intent, limits);
+      const result = await this.#candidateFromIntent(state, names, intent, limits, index);
       if (result) return result;
       state.intents = state.intents.filter(({ id }) => id !== intent.id);
     }
+    const protectedSet = new Set(state.protectedFiles);
     for (const { localPath, path, key } of names.values()) {
-      if (state.protectedFiles.includes(localPath)) continue;
-      const entry = Object.entries(state.heads).find(([, head]) => head.digest !== null && foldPath(head.path) === key);
-      const head = entry?.[1];
-      if (head?.held) continue;
+      if (checked.has(localPath) || protectedSet.has(localPath)) continue;
+      const entry = index.byKey.get(key);
+      const head = entry?.head;
+      if (head?.held) {
+        checked.add(localPath);
+        continue;
+      }
       if (head && (head.path !== path || head.localPath !== localPath)) {
         report(state, "collision", [localPath, head.localPath]);
+        checked.add(localPath);
         continue;
       }
-      const clashes = this.#clashes(state, path, entry?.[0]);
+      const clashes = this.#clashes(state, path, entry?.fileId, index);
       if (clashes.length > 0) {
         report(state, "collision", [localPath, ...clashes]);
+        checked.add(localPath);
         continue;
       }
-      const observed = await observeFile(this.#options.vault, localPath);
-      if (!observed || observed.digest === head?.digest) continue;
-      if (observed.bytes.byteLength > limits.maxPlaintextFileBytes) {
-        report(state, "unsupported", [localPath]);
+      if (!fullScan && head && !this.#dirty.has(localPath) && this.#options.vault.stat) {
+        const cached = this.#statCache.get(localPath);
+        if (cached && cached.digest === head.digest) {
+          const current = await this.#options.vault.stat(localPath);
+          if (current && current.size === cached.size && current.mtimeMs === cached.mtimeMs) {
+            checked.add(localPath);
+            continue;
+          }
+        }
+      }
+      const observed = await this.#observeCandidate(state, localPath, limits);
+      if (!observed || observed.digest === head?.digest) {
+        checked.add(localPath);
         continue;
       }
-      return { ...observed, path, localPath, fileId: entry?.[0] ?? crypto.randomUUID(),
+      return { ...observed, path, localPath, fileId: entry?.fileId ?? crypto.randomUUID(),
         ...(head === undefined ? { input: { kind: "create" } } : { input: { kind: "update" }, head }) };
     }
     return null;
   }
 
-  async #candidateFromIntent(state: JournalState, names: Map<string, LocalName>, intent: FileIntent, limits: VaultLimits): Promise<Candidate | null> {
+  async #observeCandidate(state: JournalState, path: string, limits: VaultLimits) {
+    const before = this.#options.vault.stat ? await this.#options.vault.stat(path) : null;
+    const size = before?.size ?? await this.#options.vault.size?.(path) ?? 0;
+    if (size > limits.maxPlaintextFileBytes) {
+      report(state, "unsupported", [path]);
+      return null;
+    }
+    const observation = await observeFile(this.#options.vault, path);
+    if (observation && observation.bytes.byteLength > limits.maxPlaintextFileBytes) {
+      report(state, "unsupported", [path]);
+      return null;
+    }
+    if (observation && before && this.#options.vault.stat) {
+      const after = await this.#options.vault.stat(path);
+      if (after && after.size === before.size && after.mtimeMs === before.mtimeMs && after.size === observation.bytes.byteLength) {
+        this.#statCache.set(path, { size: after.size, mtimeMs: after.mtimeMs, digest: observation.digest });
+        this.#dirty.delete(path);
+      } else {
+        this.#statCache.delete(path);
+      }
+    } else if (!observation) {
+      this.#statCache.delete(path);
+      this.#dirty.delete(path);
+    }
+    return observation;
+  }
+
+  async #candidateFromIntent(state: JournalState, names: Map<string, LocalName>, intent: FileIntent, limits: VaultLimits, index: HeadIndex): Promise<Candidate | null> {
     const head = state.heads[intent.fileId];
     if (!head || head.revision !== intent.revision || (intent.kind !== "restore" && (head.digest === null || head.held))) return null;
     const context = { head, fileId: intent.fileId, intentId: intent.id, path: head.path, localPath: head.localPath };
@@ -428,7 +610,7 @@ export class Reconciler {
     if (intent.kind === "restore") {
       const target = this.#options.paths.inspect(intent.destination ?? head.path);
       if (target.kind !== "included") return null;
-      const clashes = this.#clashes(state, target.path, intent.fileId);
+      const clashes = this.#clashes(state, target.path, intent.fileId, index);
       if (clashes.length > 0) {
         report(state, "collision", [target.path, ...clashes]);
         return null;
@@ -453,17 +635,13 @@ export class Reconciler {
     }
     const destination = names.get(intent.destination);
     if (!destination) return null;
-    const clashes = this.#clashes(state, destination.path, intent.fileId);
+    const clashes = this.#clashes(state, destination.path, intent.fileId, index);
     if (clashes.length > 0) {
       report(state, "collision", [destination.localPath, ...clashes]);
       return null;
     }
-    const observation = await observeFile(this.#options.vault, destination.localPath);
+    const observation = await this.#observeCandidate(state, destination.localPath, limits);
     if (!observation) return null;
-    if (observation.bytes.byteLength > limits.maxPlaintextFileBytes) {
-      report(state, "unsupported", [destination.localPath]);
-      return null;
-    }
     return { ...context, path: destination.path, localPath: destination.localPath, input: { kind: "rename" }, bytes: observation.bytes, digest: observation.digest };
   }
 
