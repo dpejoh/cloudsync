@@ -1,0 +1,10 @@
+{
+  "id": "cloudsync",
+  "name": "CloudSync",
+  "version": "0.1.0",
+  "minAppVersion": "1.8.10",
+  "description": "Sync notes and attachments with your own encrypted CloudSync service.",
+  "author": "dpejoh",
+  "authorUrl": "https://github.com/dpejoh",
+  "isDesktopOnly": false
+}
