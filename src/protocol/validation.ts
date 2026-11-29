@@ -1,8 +1,11 @@
 import { errorStatus, protocolDefaults } from "./v1.ts";
 import type {
-  BlobReference, ChangePage, ChangeQuery, CommitRequest, CommitResponse, DevicesResponse,
+  AuthCredentialRequest, AuthLoginRequest, AuthLoginResponse, AuthParamsResponse,
+  AuthPasswordRequest, AuthRecoverRequest, AuthRecoveryKeyRequest, AuthRecoveryKeyResponse,
+  AuthSetupRequest, AuthTotpBeginResponse, AuthTotpConfirmRequest, AuthTotpDisableRequest,
+  BlobReference, ChangePage, ChangeQuery, CommitRequest, CommitResponse, ConfirmKeyRequest, CreateVaultRequest, DevicesResponse,
   ErrorCode, ErrorResponse, InvitationResponse, PageQuery, RedeemRequest, RedeemResponse,
-  SnapshotPage, VaultLimits, VersionDescriptor, VersionsPage,
+  SnapshotPage, UpdateVaultRequest, VaultLimits, VaultSummary, VaultsResponse, VersionDescriptor, VersionsPage,
 } from "./v1.ts";
 
 export class ProtocolError extends Error {
@@ -129,11 +132,64 @@ export function canonicalCommit(request: CommitRequest): string {
   return JSON.stringify(parseCommitRequest(request));
 }
 
+function isDeviceName(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length >= 1 && value.length <= 64 && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
 export function parseRedeemRequest(value: unknown): RedeemRequest {
   const fields = object(value);
-  exactFields(fields, ["invitation"]);
+  exactFields(fields, ["invitation", "deviceName"]);
   if (!isSecret(fields.invitation)) return invalid();
-  return { invitation: fields.invitation };
+  if (!Object.hasOwn(fields, "deviceName") || fields.deviceName === undefined) {
+    return { invitation: fields.invitation };
+  }
+  if (!isDeviceName(fields.deviceName)) return invalid();
+  return { invitation: fields.invitation, deviceName: fields.deviceName.trim() };
+}
+
+export function parseCreateVaultRequest(value: unknown): CreateVaultRequest {
+  const fields = object(value);
+  exactFields(fields, ["vaultId", "encryptedName"]);
+  if (typeof fields.encryptedName !== "string" || fields.encryptedName.length < 22 ||
+      fields.encryptedName.length > 2048 || !base64url(fields.encryptedName)) return invalid();
+  if (!Object.hasOwn(fields, "vaultId") || fields.vaultId === undefined) {
+    return { encryptedName: fields.encryptedName };
+  }
+  if (!isId(fields.vaultId)) return invalid();
+  return { vaultId: fields.vaultId, encryptedName: fields.encryptedName };
+}
+
+export function parseUpdateVaultRequest(value: unknown): UpdateVaultRequest {
+  const fields = object(value);
+  exactFields(fields, ["encryptedName"]);
+  if (typeof fields.encryptedName !== "string" || fields.encryptedName.length < 22 ||
+      fields.encryptedName.length > 2048 || !base64url(fields.encryptedName)) return invalid();
+  return { encryptedName: fields.encryptedName };
+}
+
+export function parseVaultSummary(value: unknown): VaultSummary {
+  const fields = object(value);
+  exactFields(fields, ["vaultId", "generation", "encryptedName", "createdAtMs", "revision", "blobBytes"]);
+  const { vaultId, generation, encryptedName, createdAtMs, revision, blobBytes } = fields;
+  if (!isId(vaultId) || !isId(generation) || !integer(createdAtMs) || !integer(revision) || !integer(blobBytes)) return invalid();
+  if (encryptedName !== null && (typeof encryptedName !== "string" || encryptedName.length < 22 || encryptedName.length > 2048 || !base64url(encryptedName))) {
+    return invalid();
+  }
+  return { vaultId, generation, encryptedName, createdAtMs, revision, blobBytes };
+}
+
+export function parseVaultsResponse(value: unknown): VaultsResponse {
+  const fields = object(value);
+  exactFields(fields, ["vaults"]);
+  if (!Array.isArray(fields.vaults) || fields.vaults.length > 100) return invalid();
+  return { vaults: Array.from(fields.vaults, parseVaultSummary) };
+}
+
+export function parseConfirmKeyRequest(value: unknown): ConfirmKeyRequest {
+  const fields = object(value);
+  exactFields(fields, ["proof", "initialize"]);
+  if (!isSecret(fields.proof) || typeof fields.initialize !== "boolean") return invalid();
+  return { proof: fields.proof, initialize: fields.initialize };
 }
 
 export function parsePageQuery(query: URLSearchParams, kind: "changes"): ChangeQuery;
@@ -205,7 +261,7 @@ export function parseSnapshotPage(value: unknown): SnapshotPage {
   const { fields, generation, nextCursor, versions } = readPage(value, "files", ["snapshotId", "revision", "namespaceRevision"]);
   const { snapshotId, revision, namespaceRevision } = fields;
   if (!isId(snapshotId) || !integer(revision) || !integer(namespaceRevision) || namespaceRevision > revision) return invalid();
-  if (versions.some((version) => version.revision > revision || version.namespaceRevision > namespaceRevision || version.kind === "delete")) return invalid();
+  if (versions.some((version) => version.revision > revision || version.namespaceRevision > namespaceRevision)) return invalid();
   if (new Set(versions.map(({ fileId }) => fileId)).size !== versions.length) return invalid();
   return { generation, nextCursor, snapshotId, revision, namespaceRevision, files: versions };
 }
@@ -236,10 +292,18 @@ export function parseDevicesResponse(value: unknown): DevicesResponse {
   if (!Array.isArray(fields.devices)) return invalid();
   const devices = Array.from(fields.devices, (value) => {
     const device = object(value);
-    exactFields(device, ["deviceId", "enrolledAtMs", "revokedAtMs"]);
-    const { deviceId, enrolledAtMs, revokedAtMs } = device;
+    exactFields(device, ["deviceId", "enrolledAtMs", "revokedAtMs", "deviceName", "lastSeenAtMs"]);
+    const { deviceId, enrolledAtMs, revokedAtMs, deviceName, lastSeenAtMs } = device;
     if (!isId(deviceId) || !integer(enrolledAtMs) || (revokedAtMs !== null && !integer(revokedAtMs, enrolledAtMs))) return invalid();
-    return { deviceId, enrolledAtMs, revokedAtMs };
+    if (deviceName !== undefined && deviceName !== null && !isDeviceName(deviceName)) return invalid();
+    if (lastSeenAtMs !== undefined && lastSeenAtMs !== null && !integer(lastSeenAtMs)) return invalid();
+    return {
+      deviceId,
+      enrolledAtMs,
+      revokedAtMs,
+      ...(deviceName !== undefined ? { deviceName } : {}),
+      ...(lastSeenAtMs !== undefined ? { lastSeenAtMs } : {}),
+    };
   });
   return { devices };
 }
@@ -280,4 +344,158 @@ export function parseLimits(value: unknown): VaultLimits {
     maxPlaintextFileBytes, maxCiphertextChunkBytes, maxPageSize, maxVaultCiphertextBytes, feedRetentionMs,
     versionRetentionMs, operationReplayWindowMs, stagedUploadLeaseMs, snapshotTtlMs,
   };
+}
+
+function isSalt(value: unknown): value is string {
+  return base64url(value) && value.length === 22;
+}
+
+function isWrappedBlob(value: unknown): value is string {
+  return base64url(value) && value.length >= 32 && value.length <= 2048;
+}
+
+function isTotpCode(value: unknown): value is string {
+  return typeof value === "string" && /^\d{6}$/.test(value.trim());
+}
+
+export function parseAuthParamsResponse(value: unknown): AuthParamsResponse {
+  const fields = object(value);
+  exactFields(fields, ["configured", "vaultId", "totpRequired", "authSalt", "recoverySalt"]);
+  const { configured, vaultId, totpRequired, authSalt, recoverySalt } = fields;
+  if (typeof configured !== "boolean" || !isId(vaultId) || typeof totpRequired !== "boolean") return invalid();
+  if (authSalt !== undefined && !isSalt(authSalt)) return invalid();
+  if (recoverySalt !== undefined && !isSalt(recoverySalt)) return invalid();
+  return {
+    configured,
+    vaultId,
+    totpRequired,
+    ...(authSalt === undefined ? {} : { authSalt }),
+    ...(recoverySalt === undefined ? {} : { recoverySalt }),
+  };
+}
+
+export function parseAuthSetupRequest(value: unknown): AuthSetupRequest {
+  const fields = object(value);
+  exactFields(fields, ["authSalt", "authSecret", "wrappedMasterKey", "recoverySalt", "recoveryAuthSecret", "recoveryWrappedKey"]);
+  const { authSalt, authSecret, wrappedMasterKey, recoverySalt, recoveryAuthSecret, recoveryWrappedKey } = fields;
+  if (!isSalt(authSalt) || !isSecret(authSecret) || !isWrappedBlob(wrappedMasterKey) ||
+      !isSalt(recoverySalt) || !isSecret(recoveryAuthSecret) || !isWrappedBlob(recoveryWrappedKey)) {
+    return invalid();
+  }
+  return { authSalt, authSecret, wrappedMasterKey, recoverySalt, recoveryAuthSecret, recoveryWrappedKey };
+}
+
+export function parseAuthLoginRequest(value: unknown): AuthLoginRequest {
+  const fields = object(value);
+  exactFields(fields, ["authSecret", "totpCode", "deviceName"]);
+  const { authSecret, totpCode, deviceName } = fields;
+  if (!isSecret(authSecret)) return invalid();
+  if (totpCode !== undefined && !isTotpCode(totpCode)) return invalid();
+  if (deviceName !== undefined && !isDeviceName(deviceName)) return invalid();
+  return {
+    authSecret,
+    ...(totpCode === undefined ? {} : { totpCode: totpCode.trim() }),
+    ...(deviceName === undefined ? {} : { deviceName: deviceName.trim() }),
+  };
+}
+
+export function parseAuthLoginResponse(value: unknown): AuthLoginResponse {
+  const fields = object(value);
+  exactFields(fields, ["vaultId", "generation", "deviceId", "deviceCredential", "wrappedMasterKey"]);
+  const { vaultId, generation, deviceId, deviceCredential, wrappedMasterKey } = fields;
+  if (!isId(vaultId) || !isId(generation) || !isId(deviceId) || !isSecret(deviceCredential) || !isWrappedBlob(wrappedMasterKey)) {
+    return invalid();
+  }
+  return { vaultId, generation, deviceId, deviceCredential, wrappedMasterKey };
+}
+
+export function parseAuthPasswordRequest(value: unknown): AuthPasswordRequest {
+  const fields = object(value);
+  exactFields(fields, ["authSalt", "authSecret", "wrappedMasterKey", "totpCode", "recoverySalt", "recoveryAuthSecret", "recoveryWrappedKey"]);
+  const { authSalt, authSecret, wrappedMasterKey, totpCode, recoverySalt, recoveryAuthSecret, recoveryWrappedKey } = fields;
+  if (!isSalt(authSalt) || !isSecret(authSecret) || !isWrappedBlob(wrappedMasterKey)) return invalid();
+  if (totpCode !== undefined && !isTotpCode(totpCode)) return invalid();
+  const hasAnyRecovery = recoverySalt !== undefined || recoveryAuthSecret !== undefined || recoveryWrappedKey !== undefined;
+  if (hasAnyRecovery && (!isSalt(recoverySalt) || !isSecret(recoveryAuthSecret) || !isWrappedBlob(recoveryWrappedKey))) {
+    return invalid();
+  }
+  return {
+    authSalt,
+    authSecret,
+    wrappedMasterKey,
+    ...(totpCode === undefined ? {} : { totpCode: totpCode.trim() }),
+    ...(hasAnyRecovery ? {
+      recoverySalt: recoverySalt as string,
+      recoveryAuthSecret: recoveryAuthSecret as string,
+      recoveryWrappedKey: recoveryWrappedKey as string,
+    } : {}),
+  };
+}
+
+export function parseAuthRecoveryKeyRequest(value: unknown): AuthRecoveryKeyRequest {
+  const fields = object(value);
+  exactFields(fields, ["recoveryAuthSecret", "totpCode"]);
+  const { recoveryAuthSecret, totpCode } = fields;
+  if (!isSecret(recoveryAuthSecret)) return invalid();
+  if (totpCode !== undefined && !isTotpCode(totpCode)) return invalid();
+  return { recoveryAuthSecret, ...(totpCode === undefined ? {} : { totpCode: totpCode.trim() }) };
+}
+
+export function parseAuthRecoveryKeyResponse(value: unknown): AuthRecoveryKeyResponse {
+  const fields = object(value);
+  exactFields(fields, ["vaultId", "recoveryWrappedKey"]);
+  const { vaultId, recoveryWrappedKey } = fields;
+  if (!isId(vaultId) || !isWrappedBlob(recoveryWrappedKey)) return invalid();
+  return { vaultId, recoveryWrappedKey };
+}
+
+export function parseAuthRecoverRequest(value: unknown): AuthRecoverRequest {
+  const fields = object(value);
+  exactFields(fields, ["recoveryAuthSecret", "totpCode", "authSalt", "authSecret", "wrappedMasterKey", "deviceName"]);
+  const { recoveryAuthSecret, totpCode, authSalt, authSecret, wrappedMasterKey, deviceName } = fields;
+  if (!isSecret(recoveryAuthSecret) || !isSalt(authSalt) || !isSecret(authSecret) || !isWrappedBlob(wrappedMasterKey)) return invalid();
+  if (totpCode !== undefined && !isTotpCode(totpCode)) return invalid();
+  if (deviceName !== undefined && !isDeviceName(deviceName)) return invalid();
+  return {
+    recoveryAuthSecret,
+    authSalt,
+    authSecret,
+    wrappedMasterKey,
+    ...(totpCode === undefined ? {} : { totpCode: totpCode.trim() }),
+    ...(deviceName === undefined ? {} : { deviceName: deviceName.trim() }),
+  };
+}
+
+export function parseAuthTotpBeginResponse(value: unknown): AuthTotpBeginResponse {
+  const fields = object(value);
+  exactFields(fields, ["secret", "uri"]);
+  const { secret, uri } = fields;
+  if (typeof secret !== "string" || secret.length < 16 || secret.length > 64 || typeof uri !== "string" || !uri.startsWith("otpauth://totp/")) {
+    return invalid();
+  }
+  return { secret, uri };
+}
+
+export function parseAuthTotpConfirmRequest(value: unknown): AuthTotpConfirmRequest {
+  const fields = object(value);
+  exactFields(fields, ["code"]);
+  if (!isTotpCode(fields.code)) return invalid();
+  return { code: fields.code.trim() };
+}
+
+export function parseAuthTotpDisableRequest(value: unknown): AuthTotpDisableRequest {
+  const fields = object(value);
+  exactFields(fields, ["authSecret", "totpCode"]);
+  const { authSecret, totpCode } = fields;
+  if (!isSecret(authSecret) || !isTotpCode(totpCode)) return invalid();
+  return { authSecret, totpCode: totpCode.trim() };
+}
+
+export function parseAuthCredentialRequest(value: unknown): AuthCredentialRequest {
+  const fields = object(value);
+  exactFields(fields, ["authSecret", "totpCode"]);
+  const { authSecret, totpCode } = fields;
+  if (!isSecret(authSecret)) return invalid();
+  if (totpCode !== undefined && !isTotpCode(totpCode)) return invalid();
+  return { authSecret, ...(totpCode === undefined ? {} : { totpCode: totpCode.trim() }) };
 }
