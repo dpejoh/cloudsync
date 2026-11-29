@@ -3,11 +3,11 @@ import type { SQLInputValue, StatementSync } from "node:sqlite";
 import { protocolDefaults } from "../../protocol/v1.ts";
 import type {
   ChangePage, ChangeQuery, CommitRequest, CommitResponse, Device, PageQuery,
-  SnapshotPage, VaultLimits, VersionDescriptor, VersionsPage,
+  SnapshotPage, VaultLimits, VaultSummary, VersionDescriptor, VersionsPage,
 } from "../../protocol/v1.ts";
 import { ProtocolError, parseCommitResponse, parseLimits, parseVersionDescriptor } from "../../protocol/validation.ts";
 import { newSecret } from "../crypto.ts";
-import type { Authority, BlobObject, StagedBlob, VaultIdentity, VaultStore } from "../stores.ts";
+import type { AccountRecord, Authority, BlobObject, StagedBlob, VaultIdentity, VaultStore } from "../stores.ts";
 import { schema } from "./sqlite-schema.ts";
 
 interface VaultState extends VaultIdentity {
@@ -37,7 +37,7 @@ type CursorState = (
 const blobColumns = "id, object_key AS objectKey, size AS ciphertextBytes, digest, state, lease_until AS leaseUntil";
 const minute = 60_000;
 const defaultQuota = 10 * 1024 ** 3;
-const schemaVersion = 3;
+const schemaVersion = 5;
 
 function fromDatabase<T>(value: string, parse: (value: unknown) => T): T {
   try {
@@ -60,6 +60,7 @@ export class SqliteVaultStore implements VaultStore {
   readonly limits: VaultLimits;
   readonly #db: DatabaseSync;
   readonly #statements = new Map<string, StatementSync>();
+  readonly #requests = new Map<string, { resetsAt: number; count: number }>();
 
   constructor(path: string, limits: Partial<VaultLimits> = {}) {
     const defaults = protocolDefaults;
@@ -83,12 +84,42 @@ export class SqliteVaultStore implements VaultStore {
         if (version === 0) {
           this.#db.exec(schema);
           this.#db.exec(`PRAGMA user_version = ${schemaVersion}`);
-        } else if (version === 2 || (version === 1 && !this.#get("SELECT 1 FROM vault WHERE revision > 0"))) {
+        } else if (version === 4 || version === 3 || version === 2 || (version === 1 && !this.#get("SELECT 1 FROM vault WHERE revision > 0"))) {
           if (version === 1) {
             this.#db.exec("ALTER TABLE vault ADD COLUMN key_proof_verifier TEXT;");
             this.#db.exec("ALTER TABLE devices ADD COLUMN key_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (key_confirmed IN (0, 1));");
           }
-          this.#db.exec("ALTER TABLE vault ADD COLUMN last_backup_at INTEGER; ALTER TABLE devices ADD COLUMN observed_revision INTEGER;");
+          if (version <= 2) {
+            this.#db.exec("ALTER TABLE vault ADD COLUMN last_backup_at INTEGER; ALTER TABLE devices ADD COLUMN observed_revision INTEGER;");
+          }
+          if (version <= 3) {
+            this.#db.exec(`
+              ALTER TABLE vault ADD COLUMN encrypted_name TEXT;
+              ALTER TABLE vault ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+              ALTER TABLE devices ADD COLUMN device_name TEXT;
+              ALTER TABLE devices ADD COLUMN last_seen_at INTEGER;
+              CREATE TABLE IF NOT EXISTS registry (vault_id TEXT PRIMARY KEY, encrypted_name TEXT, created_at INTEGER NOT NULL) STRICT;
+              CREATE TABLE IF NOT EXISTS confirmed_devices (device_id TEXT PRIMARY KEY) STRICT;
+            `);
+          }
+          if (version <= 4) {
+            this.#db.exec(`
+              CREATE TABLE IF NOT EXISTS account (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                auth_salt TEXT NOT NULL,
+                auth_verifier TEXT NOT NULL,
+                wrapped_master_key TEXT NOT NULL,
+                recovery_salt TEXT NOT NULL,
+                recovery_verifier TEXT NOT NULL,
+                recovery_wrapped_key TEXT NOT NULL,
+                totp_secret TEXT,
+                totp_pending_secret TEXT,
+                totp_enabled INTEGER NOT NULL DEFAULT 0 CHECK (totp_enabled IN (0, 1)),
+                totp_last_step INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+              ) STRICT;
+            `);
+          }
           this.#db.exec(`PRAGMA user_version = ${schemaVersion}`);
         } else if (version !== schemaVersion) {
           throw new Error("Unsupported vault database schema");
@@ -148,6 +179,46 @@ export class SqliteVaultStore implements VaultStore {
     this.#state();
   }
 
+  headRevision(): { revision: number; generation: string } {
+    const { revision, generation } = this.#state();
+    return { revision, generation };
+  }
+
+  vaultSummary(): VaultSummary {
+    const row = this.#get<{
+      vaultId: string; generation: string; encryptedName: string | null;
+      createdAtMs: number; revision: number; blobBytes: number;
+    }>(`SELECT vault_id AS vaultId, generation, encrypted_name AS encryptedName, created_at AS createdAtMs,
+      revision, blob_bytes AS blobBytes FROM vault WHERE singleton = 1`);
+    if (!row) throw new Error("Vault owner has not been provisioned");
+    return row;
+  }
+
+  setEncryptedName(encryptedName: string): VaultSummary {
+    return this.#transaction(() => {
+      this.#state();
+      this.#run("UPDATE vault SET encrypted_name = ? WHERE singleton = 1", encryptedName);
+      return this.vaultSummary();
+    });
+  }
+
+  listRegisteredVaultIds(): { vaultId: string; encryptedName: string | null; createdAtMs: number }[] {
+    return this.#all<{ vaultId: string; encryptedName: string | null; createdAtMs: number }>(
+      "SELECT vault_id AS vaultId, encrypted_name AS encryptedName, created_at AS createdAtMs FROM registry ORDER BY created_at, vault_id");
+  }
+
+  registerVault(vaultId: string, encryptedName: string, createdAtMs: number): void {
+    this.#transaction(() => {
+      this.#run(`INSERT INTO registry(vault_id, encrypted_name, created_at) VALUES (?, ?, ?)
+        ON CONFLICT(vault_id) DO UPDATE SET encrypted_name = excluded.encrypted_name`, vaultId, encryptedName, createdAtMs);
+    });
+  }
+
+  isDeviceKeyConfirmed(deviceId: string): boolean {
+    return Boolean(this.#get("SELECT 1 FROM confirmed_devices WHERE device_id = ?", deviceId) ||
+      this.#get("SELECT 1 FROM devices WHERE id = ? AND key_confirmed = 1 AND revoked_at IS NULL", deviceId));
+  }
+
   recordCheckpointHint(deviceId: string, revision: number): void {
     this.#run(`UPDATE devices SET observed_revision = MAX(COALESCE(observed_revision, 0), ?)
       WHERE id = ? AND revoked_at IS NULL AND ? <= (SELECT revision FROM vault WHERE singleton = 1)`, revision, deviceId, revision);
@@ -164,35 +235,50 @@ export class SqliteVaultStore implements VaultStore {
       backupAgeSeconds: state.lastBackupAt === null ? null : Math.max(0, Math.floor((now - state.lastBackupAt) / 1000)) };
   }
 
-  provisionOwner(verifier: string): VaultIdentity {
+  provisionOwner(verifier: string, vaultId: string = crypto.randomUUID(), encryptedName: string | null = null): VaultIdentity {
     return this.#transaction(() => {
       if (this.#get("SELECT 1 FROM vault")) throw new Error("Vault owner is already provisioned");
-      const vaultId = crypto.randomUUID();
       const generation = crypto.randomUUID();
-      this.#run("INSERT INTO vault(singleton, vault_id, generation, owner_verifier) VALUES (1, ?, ?, ?)", vaultId, generation, verifier);
+      this.#run("INSERT INTO vault(singleton, vault_id, generation, owner_verifier, encrypted_name, created_at) VALUES (1, ?, ?, ?, ?, ?)",
+        vaultId, generation, verifier, encryptedName, Date.now());
       return { vaultId, generation };
     });
   }
+
+  #lastSeenCache = new Map<string, number>();
 
   authenticate(verifier: string): Authority | null {
     this.#state();
     if (this.#get("SELECT 1 FROM vault WHERE owner_verifier = ?", verifier)) return { kind: "owner" };
     const device = this.#get<{ id: string; confirmed: number }>("SELECT id, key_confirmed AS confirmed FROM devices WHERE verifier = ? AND revoked_at IS NULL", verifier);
-    return device ? { kind: "device", deviceId: device.id, keyConfirmed: device.confirmed === 1 } : null;
+    if (!device) return null;
+    const now = Date.now();
+    const prior = this.#lastSeenCache.get(device.id) ?? 0;
+    if (now - prior >= minute) {
+      this.#lastSeenCache.set(device.id, now);
+      this.#run("UPDATE devices SET last_seen_at = ? WHERE id = ?", now, device.id);
+    }
+    return { kind: "device", deviceId: device.id, keyConfirmed: device.confirmed === 1 };
   }
 
   recordRequest(bucket: string, now: number, requestsPerMinute: number): number | null {
-    return this.#transaction(() => {
-      const entry = this.#get<{ count: number; resetsAt: number }>("SELECT count, resets_at AS resetsAt FROM requests WHERE bucket = ?", bucket);
-      if (!entry || entry.resetsAt <= now) {
-        this.#run(`INSERT INTO requests(bucket, resets_at, count) VALUES (?, ?, 1)
-          ON CONFLICT(bucket) DO UPDATE SET resets_at = excluded.resets_at, count = 1`, bucket, now + minute);
-      } else {
-        if (entry.count >= requestsPerMinute) return Math.ceil((entry.resetsAt - now) / 1000);
-        this.#run("UPDATE requests SET count = count + 1 WHERE bucket = ?", bucket);
+    if (this.#requests.size > 1_000) {
+      for (const [key, item] of this.#requests) {
+        if (item.resetsAt <= now) this.#requests.delete(key);
       }
+    }
+    const entry = this.#requests.get(bucket);
+    if (!entry || entry.resetsAt <= now) {
+      if (this.#requests.size >= 10_000) {
+        const oldest = this.#requests.keys().next().value;
+        if (oldest !== undefined) this.#requests.delete(oldest);
+      }
+      this.#requests.set(bucket, { resetsAt: now + minute, count: 1 });
       return null;
-    });
+    }
+    if (entry.count >= requestsPerMinute) return Math.ceil((entry.resetsAt - now) / 1000);
+    entry.count++;
+    return null;
   }
 
   issueInvitation(verifier: string, expiresAtMs: number, now: number): void {
@@ -202,19 +288,94 @@ export class SqliteVaultStore implements VaultStore {
     });
   }
 
-  redeemInvitation(invitationVerifier: string, deviceId: string, deviceVerifier: string, now: number): VaultIdentity {
+  redeemInvitation(invitationVerifier: string, deviceId: string, deviceVerifier: string, now: number, deviceName?: string): VaultIdentity {
     return this.#transaction(() => {
       const { vaultId, generation } = this.#state();
       const invitation = this.#run("DELETE FROM invitations WHERE verifier = ? AND expires_at > ?", invitationVerifier, now);
       if (invitation !== 1) throw new ProtocolError("invitation_invalid");
-      this.#run("INSERT INTO devices(id, verifier, enrolled_at) VALUES (?, ?, ?)", deviceId, deviceVerifier, now);
+      this.#run("INSERT INTO devices(id, verifier, enrolled_at, device_name, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+        deviceId, deviceVerifier, now, deviceName ?? null, now);
       return { vaultId, generation };
     });
   }
 
-  confirmDeviceKey(deviceId: string, proofVerifier: string, initialize: boolean): void {
+  enrollDirectDevice(deviceId: string, deviceVerifier: string, now: number, deviceName?: string): VaultIdentity {
+    return this.#transaction(() => {
+      const { vaultId, generation } = this.#state();
+      this.#run("INSERT INTO devices(id, verifier, enrolled_at, device_name, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+        deviceId, deviceVerifier, now, deviceName ?? null, now);
+      return { vaultId, generation };
+    });
+  }
+
+  getAccount(): AccountRecord | null {
+    const row = this.#get<{
+      authSalt: string; authVerifier: string; wrappedMasterKey: string;
+      recoverySalt: string; recoveryVerifier: string; recoveryWrappedKey: string;
+      totpSecret: string | null; totpPendingSecret: string | null;
+      totpEnabled: number; totpLastStep: number; updatedAtMs: number;
+    }>(`SELECT auth_salt AS authSalt, auth_verifier AS authVerifier, wrapped_master_key AS wrappedMasterKey,
+      recovery_salt AS recoverySalt, recovery_verifier AS recoveryVerifier, recovery_wrapped_key AS recoveryWrappedKey,
+      totp_secret AS totpSecret, totp_pending_secret AS totpPendingSecret,
+      totp_enabled AS totpEnabled, totp_last_step AS totpLastStep, updated_at AS updatedAtMs
+      FROM account WHERE singleton = 1`);
+    if (!row) return null;
+    return { ...row, totpEnabled: row.totpEnabled === 1 };
+  }
+
+  saveAccount(account: AccountRecord): void {
     this.#transaction(() => {
-      if (!this.#get("SELECT 1 FROM devices WHERE id = ? AND revoked_at IS NULL", deviceId)) throw new ProtocolError("unauthenticated");
+      this.#state();
+      this.#run(`INSERT INTO account(
+          singleton, auth_salt, auth_verifier, wrapped_master_key,
+          recovery_salt, recovery_verifier, recovery_wrapped_key,
+          totp_secret, totp_pending_secret, totp_enabled, totp_last_step, updated_at
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(singleton) DO UPDATE SET
+          auth_salt = excluded.auth_salt,
+          auth_verifier = excluded.auth_verifier,
+          wrapped_master_key = excluded.wrapped_master_key,
+          recovery_salt = excluded.recovery_salt,
+          recovery_verifier = excluded.recovery_verifier,
+          recovery_wrapped_key = excluded.recovery_wrapped_key,
+          totp_secret = excluded.totp_secret,
+          totp_pending_secret = excluded.totp_pending_secret,
+          totp_enabled = excluded.totp_enabled,
+          totp_last_step = excluded.totp_last_step,
+          updated_at = excluded.updated_at`,
+        account.authSalt, account.authVerifier, account.wrappedMasterKey,
+        account.recoverySalt, account.recoveryVerifier, account.recoveryWrappedKey,
+        account.totpSecret, account.totpPendingSecret, account.totpEnabled ? 1 : 0,
+        account.totpLastStep, account.updatedAtMs);
+    });
+  }
+
+  setTotpPending(secret: string, now: number): void {
+    this.#transaction(() => {
+      this.#run("UPDATE account SET totp_pending_secret = ?, updated_at = ? WHERE singleton = 1", secret, now);
+    });
+  }
+
+  enableTotp(secret: string, lastStep: number, now: number): void {
+    this.#transaction(() => {
+      this.#run("UPDATE account SET totp_secret = ?, totp_pending_secret = NULL, totp_enabled = 1, totp_last_step = ?, updated_at = ? WHERE singleton = 1",
+        secret, lastStep, now);
+    });
+  }
+
+  disableTotp(now: number): void {
+    this.#transaction(() => {
+      this.#run("UPDATE account SET totp_secret = NULL, totp_pending_secret = NULL, totp_enabled = 0, totp_last_step = 0, updated_at = ? WHERE singleton = 1", now);
+    });
+  }
+
+  recordTotpStep(step: number): void {
+    this.#run("UPDATE account SET totp_last_step = MAX(totp_last_step, ?) WHERE singleton = 1", step);
+  }
+
+  confirmDeviceKey(deviceId: string, proofVerifier: string, initialize: boolean, delegated = false): void {
+    this.#transaction(() => {
+      if (!delegated && !this.#get("SELECT 1 FROM devices WHERE id = ? AND revoked_at IS NULL", deviceId)) throw new ProtocolError("unauthenticated");
       const vault = this.#get<{ proof: string | null; revision: number }>("SELECT key_proof_verifier AS proof, revision FROM vault WHERE singleton = 1");
       if (!vault) throw new ProtocolError("unavailable");
       if (vault.proof === null) {
@@ -224,12 +385,26 @@ export class SqliteVaultStore implements VaultStore {
       } else if (vault.proof !== proofVerifier) {
         throw new ProtocolError("key_conflict");
       }
-      this.#run("UPDATE devices SET key_confirmed = 1 WHERE id = ?", deviceId);
+      if (delegated) {
+        this.#run("INSERT OR IGNORE INTO confirmed_devices(device_id) VALUES (?)", deviceId);
+      } else {
+        this.#run("UPDATE devices SET key_confirmed = 1 WHERE id = ?", deviceId);
+      }
     });
   }
 
   listDevices(): Device[] {
-    return this.#all<Device>("SELECT id AS deviceId, enrolled_at AS enrolledAtMs, revoked_at AS revokedAtMs FROM devices ORDER BY enrolled_at, id");
+    return this.#all<{
+      deviceId: string; enrolledAtMs: number; revokedAtMs: number | null;
+      deviceName: string | null; lastSeenAtMs: number | null;
+    }>("SELECT id AS deviceId, enrolled_at AS enrolledAtMs, revoked_at AS revokedAtMs, device_name AS deviceName, last_seen_at AS lastSeenAtMs FROM devices ORDER BY enrolled_at, id")
+      .map(({ deviceId, enrolledAtMs, revokedAtMs, deviceName, lastSeenAtMs }) => ({
+        deviceId,
+        enrolledAtMs,
+        revokedAtMs,
+        ...(deviceName !== null ? { deviceName } : {}),
+        ...(lastSeenAtMs !== null ? { lastSeenAtMs } : {}),
+      }));
   }
 
   revokeDevice(deviceId: string, now: number): void {

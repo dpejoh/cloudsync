@@ -1,11 +1,25 @@
 import { endpoints, errorStatus, protocolDefaults } from "../protocol/v1.ts";
-import type { ErrorCode, ErrorResponse } from "../protocol/v1.ts";
-import { ProtocolError, canonicalCommit, isId, isSecret, parseCommitRequest, parseConfirmKeyRequest, parsePageQuery, parseRedeemRequest } from "../protocol/validation.ts";
+import type { ErrorCode, ErrorResponse, VaultSummary } from "../protocol/v1.ts";
+import { formatOtpAuthUri, generateTotpSecret, verifyTotpCode } from "../protocol/totp.ts";
+import {
+  ProtocolError, canonicalCommit, isId, isSecret, parseAuthCredentialRequest, parseAuthLoginRequest,
+  parseAuthPasswordRequest, parseAuthRecoverRequest, parseAuthRecoveryKeyRequest, parseAuthSetupRequest,
+  parseAuthTotpConfirmRequest, parseAuthTotpDisableRequest, parseCommitRequest, parseConfirmKeyRequest,
+  parseCreateVaultRequest, parsePageQuery, parseRedeemRequest, parseUpdateVaultRequest,
+} from "../protocol/validation.ts";
 import { digest, newSecret } from "./crypto.ts";
-import type { Authority, BlobStore, VaultStore } from "./stores.ts";
+import type { AccountRecord, Authority, BlobStore, VaultStore } from "./stores.ts";
 
 const commitBodyLimit = 64 * 1024;
 const enrollmentBodyLimit = 1024;
+const authBodyLimit = 8 * 1024;
+
+function equalVerifier(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
 
 function json(body: object, status = 200, headers: Record<string, string> = {}): Response {
   return Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
@@ -72,10 +86,22 @@ async function readJson(request: Request, limit: number): Promise<unknown> {
   requireMediaType(request, "application/json");
   const bytes = await readBody(request, limit);
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes)) as unknown;
   } catch {
     throw new ProtocolError("invalid_input");
   }
+}
+
+export interface CommitNotification {
+  deviceId: string;
+  revision: number;
+  generation: string;
+}
+
+export interface VaultRegistryHooks {
+  listVaults(): Promise<VaultSummary[]>;
+  createVault(encryptedName: string, vaultId?: string): Promise<VaultSummary>;
+  updateVaultName(vaultId: string, encryptedName: string): Promise<VaultSummary>;
 }
 
 export interface ServiceOptions {
@@ -84,6 +110,10 @@ export interface ServiceOptions {
   now?: () => number;
   requestsPerMinute?: number;
   enrollmentRequestsPerMinute?: number;
+  onCommit?: (event: CommitNotification) => void;
+  onRevoke?: (deviceId: string) => void;
+  registry?: VaultRegistryHooks;
+  authenticateExternal?: (verifier: string) => Promise<Authority | null>;
 }
 
 export class ProtocolService {
@@ -92,6 +122,10 @@ export class ProtocolService {
   readonly #now: () => number;
   readonly #requestsPerMinute: number;
   readonly #enrollmentRequestsPerMinute: number;
+  readonly #onCommit: ((event: CommitNotification) => void) | undefined;
+  readonly #onRevoke: ((deviceId: string) => void) | undefined;
+  readonly #registry: VaultRegistryHooks | undefined;
+  readonly #authenticateExternal: ((verifier: string) => Promise<Authority | null>) | undefined;
   readonly #uploads = new Map<string, number>();
   #collection: Promise<void> | undefined;
 
@@ -99,19 +133,54 @@ export class ProtocolService {
     this.#vault = options.vault;
     this.#blobs = options.blobs;
     this.#now = options.now ?? Date.now;
-    this.#requestsPerMinute = options.requestsPerMinute ?? 600;
+    this.#requestsPerMinute = options.requestsPerMinute ?? 3_000;
     this.#enrollmentRequestsPerMinute = options.enrollmentRequestsPerMinute ?? 30;
+    this.#onCommit = options.onCommit;
+    this.#onRevoke = options.onRevoke;
+    this.#registry = options.registry;
+    this.#authenticateExternal = options.authenticateExternal;
   }
 
   async checkReady(): Promise<void> {
     await Promise.all([this.#vault.checkReady(), this.#blobs.checkReady()]);
   }
 
+  async #resolveAuthority(verifier: string): Promise<Authority | null> {
+    if (this.#authenticateExternal) {
+      const external = await this.#authenticateExternal(verifier);
+      if (!external) return null;
+      if (external.kind === "owner") return external;
+      const confirmed = this.#vault.isDeviceKeyConfirmed ? await this.#vault.isDeviceKeyConfirmed(external.deviceId) : false;
+      return { kind: "device", deviceId: external.deviceId, keyConfirmed: confirmed };
+    }
+    return this.#vault.authenticate(verifier);
+  }
+
+  async authenticateWakeDevice(credential: unknown): Promise<{ deviceId: string; revision: number; generation: string } | null> {
+    if (!isSecret(credential)) return null;
+    try {
+      const authority = await this.#resolveAuthority(await digest(credential));
+      if (!authority || authority.kind !== "device" || !authority.keyConfirmed) return null;
+      if (this.#vault.headRevision) {
+        const head = await this.#vault.headRevision();
+        return { deviceId: authority.deviceId, revision: head.revision, generation: head.generation };
+      }
+      const page = await this.#vault.changes({ afterRevision: 0, limit: 1 }, this.#now());
+      if ("snapshotCursor" in page) {
+        const snap = await this.#vault.snapshot({ cursor: page.snapshotCursor, limit: 1 }, this.#now());
+        return { deviceId: authority.deviceId, revision: snap.revision, generation: snap.generation };
+      }
+      return { deviceId: authority.deviceId, revision: page.upperRevision, generation: page.generation };
+    } catch {
+      return null;
+    }
+  }
+
   async #authority(request: Request): Promise<Authority> {
     const authorization = request.headers.get("authorization");
     const credential = authorization?.match(/^Bearer ([A-Za-z0-9_-]+)$/i)?.[1];
     if (!isSecret(credential)) throw new ProtocolError("unauthenticated");
-    const authority = await this.#vault.authenticate(await digest(credential));
+    const authority = await this.#resolveAuthority(await digest(credential));
     if (!authority) throw new ProtocolError("unauthenticated");
     return authority;
   }
@@ -130,17 +199,49 @@ export class ProtocolService {
         const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
         if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
         if (url.search !== "") throw new ProtocolError("invalid_input");
-        const { invitation } = parseRedeemRequest(await readJson(request, enrollmentBodyLimit));
+        const { invitation, deviceName } = parseRedeemRequest(await readJson(request, enrollmentBodyLimit));
         const deviceId = crypto.randomUUID();
         const deviceCredential = newSecret();
-        const identity = await this.#vault.redeemInvitation(await digest(invitation), deviceId, await digest(deviceCredential), this.#now());
+        const identity = await this.#vault.redeemInvitation(await digest(invitation), deviceId, await digest(deviceCredential), this.#now(), deviceName);
         return json({ ...identity, deviceId, deviceCredential });
+      }
+
+      if (pathname.startsWith("/v1/auth/")) {
+        return await this.#handleAuth(request, url, clientAddress, now);
       }
 
       const authority = await this.#authority(request);
       const bucket = authority.kind === "owner" ? "owner" : `device:${authority.deviceId}`;
       const retry = await this.#vault.recordRequest(bucket, now, this.#requestsPerMinute);
       if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+
+      if (pathname === endpoints.vaults) {
+        if (url.search !== "") throw new ProtocolError("invalid_input");
+        if (method === "GET") {
+          if (this.#registry) return json({ vaults: await this.#registry.listVaults() });
+          if (this.#vault.vaultSummary) return json({ vaults: [await this.#vault.vaultSummary()] });
+          throw new ProtocolError("not_found");
+        }
+        if (method === "POST") {
+          const { encryptedName, vaultId } = parseCreateVaultRequest(await readJson(request, enrollmentBodyLimit * 4));
+          if (!this.#registry) throw new ProtocolError("not_found");
+          return json(await this.#registry.createVault(encryptedName, vaultId), 201);
+        }
+        throw new ProtocolError("not_found");
+      }
+
+      const vaultMetaId = pathname.match(/^\/v1\/vaults\/([^/]+)$/)?.[1];
+      if (vaultMetaId !== undefined && method === "PATCH") {
+        if (!isId(vaultMetaId) || url.search !== "") throw new ProtocolError("invalid_input");
+        const { encryptedName } = parseUpdateVaultRequest(await readJson(request, enrollmentBodyLimit * 4));
+        if (this.#registry) return json(await this.#registry.updateVaultName(vaultMetaId, encryptedName));
+        if (this.#vault.setEncryptedName && this.#vault.vaultSummary) {
+          const current = await this.#vault.vaultSummary();
+          if (current.vaultId !== vaultMetaId) throw new ProtocolError("not_found");
+          return json(await this.#vault.setEncryptedName(encryptedName));
+        }
+        throw new ProtocolError("not_found");
+      }
 
       const devicePath = pathname.match(/^\/v1\/devices\/([^/]+)$/)?.[1];
       if (pathname === endpoints.invitations || pathname === endpoints.devices || devicePath !== undefined) {
@@ -156,6 +257,7 @@ export class ProtocolService {
         if (method === "DELETE" && devicePath !== undefined) {
           if (!isId(devicePath)) throw new ProtocolError("invalid_input");
           await this.#vault.revokeDevice(devicePath, now);
+          this.#onRevoke?.(devicePath);
           return empty();
         }
         throw new ProtocolError("not_found");
@@ -166,6 +268,7 @@ export class ProtocolService {
         const query = parsePageQuery(searchParams, "changes");
         this.#checkPageLimit(query.limit);
         const page = await this.#vault.changes(query, now);
+        if (authority.keyConfirmed && query.afterRevision !== undefined) await this.#vault.recordCheckpointHint?.(authority.deviceId, query.afterRevision);
         return "snapshotCursor" in page ? failure("cursor_expired", page) : json(page);
       }
       if (method === "GET" && pathname === endpoints.snapshot) {
@@ -184,7 +287,7 @@ export class ProtocolService {
       if (url.search !== "") throw new ProtocolError("invalid_input");
       if (pathname === endpoints.confirmKey && method === "POST") {
         const { proof, initialize } = parseConfirmKeyRequest(await readJson(request, enrollmentBodyLimit));
-        await this.#vault.confirmDeviceKey(authority.deviceId, await digest(proof), initialize);
+        await this.#vault.confirmDeviceKey(authority.deviceId, await digest(proof), initialize, this.#authenticateExternal !== undefined);
         return empty();
       }
       if (pathname === endpoints.limits && method === "GET") return json(this.#vault.limits);
@@ -195,7 +298,13 @@ export class ProtocolService {
         const replay = await this.#vault.replayCommit(commit.operationId, checksum, this.#now());
         if (replay) return json(replay);
         if (commit.blobs.length !== 0) await this.#blobs.checkReady();
-        return json(await this.#vault.commit(commit, checksum, this.#now()));
+        const committed = await this.#vault.commit(commit, checksum, this.#now());
+        this.#onCommit?.({
+          deviceId: authority.deviceId,
+          revision: committed.version.revision,
+          generation: committed.generation,
+        });
+        return json(committed);
       }
       const blobId = pathname.match(/^\/v1\/vault\/blobs\/([^/]+)$/)?.[1];
       if (blobId !== undefined) {
@@ -217,6 +326,192 @@ export class ProtocolService {
     } catch (error) {
       return failure(error instanceof ProtocolError ? error.code : "unavailable");
     }
+  }
+
+  async #verifyAccountTotp(account: AccountRecord, code: string | undefined, now: number): Promise<void> {
+    if (!account.totpEnabled) return;
+    if (!code) throw new ProtocolError("totp_required");
+    if (!account.totpSecret) throw new ProtocolError("unavailable");
+    const check = await verifyTotpCode(account.totpSecret, code, now, account.totpLastStep);
+    if (!check.valid) throw new ProtocolError("totp_invalid");
+    await this.#vault.recordTotpStep?.(check.step);
+  }
+
+  async #handleAuth(request: Request, url: URL, clientAddress: string, now: number): Promise<Response> {
+    const { pathname } = url;
+    const method = request.method;
+    if (url.search !== "") throw new ProtocolError("invalid_input");
+    if (!this.#vault.getAccount || !this.#vault.saveAccount || !this.#vault.enrollDirectDevice || !this.#vault.vaultSummary) {
+      throw new ProtocolError("not_found");
+    }
+
+    // Unauthenticated (rate-limited) endpoints
+    if (pathname === endpoints.authParams && method === "GET") {
+      const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
+      if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+      const summary = await this.#vault.vaultSummary();
+      const account = await this.#vault.getAccount();
+      if (!account) {
+        return json({ configured: false, vaultId: summary.vaultId, totpRequired: false });
+      }
+      return json({
+        configured: true,
+        vaultId: summary.vaultId,
+        totpRequired: account.totpEnabled,
+        authSalt: account.authSalt,
+        recoverySalt: account.recoverySalt,
+      });
+    }
+
+    if (pathname === endpoints.authLogin && method === "POST") {
+      const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
+      if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+      const account = await this.#vault.getAccount();
+      if (!account) throw new ProtocolError("not_found");
+      const { authSecret, totpCode, deviceName } = parseAuthLoginRequest(await readJson(request, authBodyLimit));
+      if (!equalVerifier(await digest(authSecret), account.authVerifier)) throw new ProtocolError("unauthenticated");
+      await this.#verifyAccountTotp(account, totpCode, now);
+      const deviceId = crypto.randomUUID();
+      const deviceCredential = newSecret();
+      const identity = await this.#vault.enrollDirectDevice(deviceId, await digest(deviceCredential), now, deviceName);
+      return json({ ...identity, deviceId, deviceCredential, wrappedMasterKey: account.wrappedMasterKey });
+    }
+
+    if (pathname === endpoints.authRecoveryKey && method === "POST") {
+      const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
+      if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+      const account = await this.#vault.getAccount();
+      if (!account) throw new ProtocolError("not_found");
+      const { recoveryAuthSecret, totpCode } = parseAuthRecoveryKeyRequest(await readJson(request, authBodyLimit));
+      if (!equalVerifier(await digest(recoveryAuthSecret), account.recoveryVerifier)) throw new ProtocolError("unauthenticated");
+      await this.#verifyAccountTotp(account, totpCode, now);
+      const summary = await this.#vault.vaultSummary();
+      return json({ vaultId: summary.vaultId, recoveryWrappedKey: account.recoveryWrappedKey });
+    }
+
+    if (pathname === endpoints.authRecover && method === "POST") {
+      const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
+      if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+      const account = await this.#vault.getAccount();
+      if (!account) throw new ProtocolError("not_found");
+      const req = parseAuthRecoverRequest(await readJson(request, authBodyLimit));
+      if (!equalVerifier(await digest(req.recoveryAuthSecret), account.recoveryVerifier)) throw new ProtocolError("unauthenticated");
+      await this.#verifyAccountTotp(account, req.totpCode, now);
+      await this.#vault.saveAccount({
+        ...account,
+        authSalt: req.authSalt,
+        authVerifier: await digest(req.authSecret),
+        wrappedMasterKey: req.wrappedMasterKey,
+        updatedAtMs: now,
+      });
+      const deviceId = crypto.randomUUID();
+      const deviceCredential = newSecret();
+      const identity = await this.#vault.enrollDirectDevice(deviceId, await digest(deviceCredential), now, req.deviceName);
+      return json({ ...identity, deviceId, deviceCredential });
+    }
+
+    if (pathname === endpoints.authDevices && method === "POST") {
+      const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
+      if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+      const account = await this.#vault.getAccount();
+      if (!account) throw new ProtocolError("not_found");
+      const { authSecret, totpCode } = parseAuthCredentialRequest(await readJson(request, authBodyLimit));
+      if (!equalVerifier(await digest(authSecret), account.authVerifier)) throw new ProtocolError("unauthenticated");
+      await this.#verifyAccountTotp(account, totpCode, now);
+      return json({ devices: await this.#vault.listDevices() });
+    }
+
+    const revokeId = pathname.match(/^\/v1\/auth\/devices\/([^/]+)\/revoke$/)?.[1];
+    if (revokeId !== undefined && method === "POST") {
+      if (!isId(revokeId)) throw new ProtocolError("invalid_input");
+      const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
+      if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+      const account = await this.#vault.getAccount();
+      if (!account) throw new ProtocolError("not_found");
+      const { authSecret, totpCode } = parseAuthCredentialRequest(await readJson(request, authBodyLimit));
+      if (!equalVerifier(await digest(authSecret), account.authVerifier)) throw new ProtocolError("unauthenticated");
+      await this.#verifyAccountTotp(account, totpCode, now);
+      await this.#vault.revokeDevice(revokeId, now);
+      this.#onRevoke?.(revokeId);
+      return empty();
+    }
+
+    // Authenticated endpoints (require owner OR confirmed device)
+    const authority = await this.#authority(request);
+    const bucket = authority.kind === "owner" ? "owner" : `device:${authority.deviceId}`;
+    const retry = await this.#vault.recordRequest(bucket, now, this.#requestsPerMinute);
+    if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+    if (authority.kind === "device" && !authority.keyConfirmed) throw new ProtocolError("key_unconfirmed");
+
+    if (pathname === endpoints.authSetup && method === "POST") {
+      if (await this.#vault.getAccount()) throw new ProtocolError("name_conflict");
+      const req = parseAuthSetupRequest(await readJson(request, authBodyLimit));
+      await this.#vault.saveAccount({
+        authSalt: req.authSalt,
+        authVerifier: await digest(req.authSecret),
+        wrappedMasterKey: req.wrappedMasterKey,
+        recoverySalt: req.recoverySalt,
+        recoveryVerifier: await digest(req.recoveryAuthSecret),
+        recoveryWrappedKey: req.recoveryWrappedKey,
+        totpSecret: null,
+        totpPendingSecret: null,
+        totpEnabled: false,
+        totpLastStep: 0,
+        updatedAtMs: now,
+      });
+      return empty();
+    }
+
+    if (pathname === endpoints.authPassword && method === "POST") {
+      const account = await this.#vault.getAccount();
+      if (!account) throw new ProtocolError("not_found");
+      const req = parseAuthPasswordRequest(await readJson(request, authBodyLimit));
+      await this.#verifyAccountTotp(account, req.totpCode, now);
+      await this.#vault.saveAccount({
+        ...account,
+        authSalt: req.authSalt,
+        authVerifier: await digest(req.authSecret),
+        wrappedMasterKey: req.wrappedMasterKey,
+        ...(req.recoverySalt && req.recoveryAuthSecret && req.recoveryWrappedKey ? {
+          recoverySalt: req.recoverySalt,
+          recoveryVerifier: await digest(req.recoveryAuthSecret),
+          recoveryWrappedKey: req.recoveryWrappedKey,
+        } : {}),
+        updatedAtMs: now,
+      });
+      return empty();
+    }
+
+    if (pathname === endpoints.authTotpBegin && method === "POST") {
+      const account = await this.#vault.getAccount();
+      if (!account) throw new ProtocolError("not_found");
+      const secret = generateTotpSecret();
+      await this.#vault.setTotpPending?.(secret, now);
+      const summary = await this.#vault.vaultSummary();
+      return json({ secret, uri: formatOtpAuthUri(secret, `Vault-${summary.vaultId.slice(0, 8)}`) });
+    }
+
+    if (pathname === endpoints.authTotpConfirm && method === "POST") {
+      const account = await this.#vault.getAccount();
+      if (!account || !account.totpPendingSecret) throw new ProtocolError("not_found");
+      const { code } = parseAuthTotpConfirmRequest(await readJson(request, authBodyLimit));
+      const check = await verifyTotpCode(account.totpPendingSecret, code, now, 0);
+      if (!check.valid) throw new ProtocolError("totp_invalid");
+      await this.#vault.enableTotp?.(account.totpPendingSecret, check.step, now);
+      return empty();
+    }
+
+    if (pathname === endpoints.authTotpDisable && method === "POST") {
+      const account = await this.#vault.getAccount();
+      if (!account || !account.totpEnabled || !account.totpSecret) throw new ProtocolError("not_found");
+      const { authSecret, totpCode } = parseAuthTotpDisableRequest(await readJson(request, authBodyLimit));
+      if (!equalVerifier(await digest(authSecret), account.authVerifier)) throw new ProtocolError("unauthenticated");
+      await this.#verifyAccountTotp(account, totpCode, now);
+      await this.#vault.disableTotp?.(now);
+      return empty();
+    }
+
+    throw new ProtocolError("not_found");
   }
 
   #checkPageLimit(limit: number | undefined): void {
