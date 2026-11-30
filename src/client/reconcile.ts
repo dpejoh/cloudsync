@@ -7,6 +7,7 @@ import { IntegrityError, VaultCrypto, contentDigest } from "./crypto.ts";
 import type { OperationInput } from "./crypto.ts";
 import { DurableJournal, report } from "./journal.ts";
 import type { Bytes, FileIntent, Head, JournalState, PendingIncoming, PendingSnapshot } from "./journal.ts";
+import type { SyncFilter } from "./filter.ts";
 import { PortablePaths, foldPath, pathsOverlap } from "./paths.ts";
 import { observeFile } from "./vault.ts";
 import type { LocalVault } from "./vault.ts";
@@ -48,15 +49,37 @@ export interface MissingLocalFile {
   revision: number;
 }
 
+export interface DeletedFileEntry {
+  fileId: string;
+  path: string;
+  revision: number;
+}
+
+export interface SyncProgress {
+  phase: "pulling" | "pushing";
+  done: number;
+  total: number;
+}
+
+export interface ReconcilerEvent {
+  kind: "upload" | "download" | "rename" | "delete" | "restore" | "conflict" | "skip" | "error";
+  path?: string;
+  detail?: string;
+  bytes?: number;
+}
+
 export interface ReconcilerOptions {
   api: VaultApi;
   crypto: VaultCrypto;
   journal: DurableJournal;
   vault: LocalVault;
   paths: PortablePaths;
+  filter?: SyncFilter;
   now?: () => number;
   pageSize?: number;
   interrupt?: (point: ApplyPoint) => void;
+  onEvent?: (event: ReconcilerEvent) => void;
+  onProgress?: (progress: SyncProgress | null) => void;
 }
 
 type LocalIntent = { kind: "delete"; path: string } | { kind: "rename"; path: string; destination: string }
@@ -74,10 +97,18 @@ export class Reconciler {
   readonly #options: ReconcilerOptions;
   readonly #statCache = new Map<string, CachedStat>();
   readonly #dirty = new Set<string>();
+  readonly #loggedSkips = new Set<string>();
   #tail: Promise<void> = Promise.resolve();
 
   constructor(options: ReconcilerOptions) {
     this.#options = options;
+  }
+
+  #emitSkip(path: string, reason: string): void {
+    const key = `${path}:${reason}`;
+    if (this.#loggedSkips.has(key)) return;
+    this.#loggedSkips.add(key);
+    this.#options.onEvent?.({ kind: "skip", path, detail: reason });
   }
 
   idle(): Promise<void> {
@@ -102,6 +133,7 @@ export class Reconciler {
       const state = await this.#options.journal.read();
       const source = this.#options.paths.inspect(intent.path);
       if (source.kind !== "included") return;
+      if (this.#options.filter && !this.#options.filter.shouldSync(source.path).allowed) return;
       if (intent.kind === "delete" && (this.#options.vault.size ? await this.#options.vault.size(intent.path) !== null :
         await this.#options.vault.read(intent.path) !== null)) return;
       const chained = state.intents.find((record) => record.kind === "rename" && record.destination === intent.path);
@@ -163,12 +195,89 @@ export class Reconciler {
       const missing: MissingLocalFile[] = [];
       for (const [fileId, head] of Object.entries(state.heads)) {
         if (head.digest === null || head.held || intentIds.has(fileId) || present.has(head.localPath)) continue;
+        if (this.#options.filter && !this.#options.filter.shouldSync(head.path).allowed) continue;
         const exists = this.#options.vault.size
           ? await this.#options.vault.size(head.localPath) !== null
           : await this.#options.vault.read(head.localPath) !== null;
         if (!exists) missing.push({ fileId, path: head.path, localPath: head.localPath, revision: head.revision });
       }
       return missing.sort((left, right) => left.path.localeCompare(right.path));
+    });
+  }
+
+  deletedFiles(): Promise<DeletedFileEntry[]> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      const deleted: DeletedFileEntry[] = [];
+      for (const [fileId, head] of Object.entries(state.heads)) {
+        if (head.digest === null) {
+          deleted.push({ fileId, path: head.path, revision: head.revision });
+        }
+      }
+      return deleted.sort((left, right) => right.revision - left.revision);
+    });
+  }
+
+  downloadVersionBytes(fileId: string, revision: number): Promise<{ path: string; bytes: Bytes } | null> {
+    return this.#queue(async () => {
+      const state = await this.#options.journal.read();
+      if (!isId(fileId)) throw new Error("Invalid file identity");
+      let cursor: string | null = null;
+      do {
+        const page = await this.#options.api.versions(fileId, cursor);
+        if (page.generation !== state.checkpoint?.generation) throw new IntegrityError("Version history has a different generation");
+        const target = page.versions.find((entry) => entry.revision === revision);
+        if (target) {
+          if (target.fileId !== fileId) throw new IntegrityError("Version history contains an unrelated file");
+          if (target.kind === "delete") return null;
+          const authenticated = await this.#options.crypto.authenticate(target);
+          const bytes = await this.#download(target, authenticated);
+          if (bytes === null) return null;
+          return { path: authenticated.path, bytes };
+        }
+        cursor = page.nextCursor;
+      } while (cursor !== null);
+      return null;
+    });
+  }
+
+  applyFilterChange(): Promise<void> {
+    this.#loggedSkips.clear();
+    return this.#queue(async () => {
+      if (!this.#options.filter) return;
+      const state = await this.#options.journal.read();
+      let changed = false;
+      for (const [fileId, head] of Object.entries(state.heads)) {
+        if (head.digest !== "filtered" || !head.held) continue;
+        if (!this.#options.filter.shouldSync(head.path).allowed) continue;
+        const page = await this.#options.api.versions(fileId, null);
+        if (page.generation !== state.checkpoint?.generation) continue;
+        const current = page.versions.find(({ revision }) => revision === head.revision);
+        if (!current || current.fileId !== fileId || current.kind === "delete") continue;
+        const authenticated = await this.#options.crypto.authenticate(current);
+        if (!this.#options.filter.shouldSync(authenticated.path, authenticated.plaintextBytes).allowed) continue;
+        const exists = this.#options.vault.size
+          ? await this.#options.vault.size(head.localPath) !== null
+          : await this.#options.vault.read(head.localPath) !== null;
+        if (!exists) {
+          const bytes = await this.#download(current, authenticated);
+          if (bytes !== null) {
+            const res = await this.#options.vault.createExclusive(head.localPath, bytes);
+            if (res === "applied") {
+              head.digest = await contentDigest(bytes);
+              head.held = false;
+              this.markDirty(head.localPath);
+              this.#options.onEvent?.({ kind: "download", path: head.localPath, bytes: bytes.byteLength });
+              changed = true;
+            }
+          }
+        } else {
+          head.held = false;
+          this.markDirty(head.localPath);
+          changed = true;
+        }
+      }
+      if (changed) await this.#save(state);
     });
   }
 
@@ -215,23 +324,33 @@ export class Reconciler {
         const limits = await this.#options.api.limits();
         await this.#catchUp(state, limits, true);
         const checked = new Set<string>();
+        let pushed = 0;
         for (let attempts = 0;;) {
           const candidate = await this.#candidate(state, limits, checked, fullScan);
           if (candidate === null) break;
+          pushed++;
+          this.#options.onProgress?.({ phase: "pushing", done: pushed, total: pushed });
           await this.#stageOutgoing(state, candidate, limits);
-          const result = await this.#sendOutgoing(state);
-          attempts = result ? 0 : attempts + 1;
+          const outcome = await this.#sendOutgoing(state);
+          attempts = outcome !== "conflict" ? 0 : attempts + 1;
+          if (outcome === "advanced") {
+            checked.add(candidate.localPath);
+            continue;
+          }
           const before = state.checkpoint?.revision ?? -1;
           await this.#catchUp(state, limits);
-          if (result) checked.add(candidate.localPath);
-          if (!result || (state.checkpoint?.revision ?? -1) !== before + (result ? 1 : 0)) checked.clear();
-          if (!result && attempts >= 4) throw new Error("Repeated vault revision conflicts");
+          if (outcome === "queued") checked.add(candidate.localPath);
+          if (outcome === "conflict" || (state.checkpoint?.revision ?? -1) !== before + (outcome === "queued" ? 1 : 0)) checked.clear();
+          if (outcome === "conflict" && attempts >= 4) throw new Error("Repeated vault revision conflicts");
         }
         await this.#save(state);
       } catch (error) {
         if (!(error instanceof Paused)) report(state, error instanceof IntegrityError ? "integrity" : "unavailable");
+        this.#options.onEvent?.({ kind: "error", detail: error instanceof Error ? error.message : "Sync failed" });
         await this.#save(state);
         throw error;
+      } finally {
+        this.#options.onProgress?.(null);
       }
     });
   }
@@ -288,8 +407,15 @@ export class Reconciler {
       }
       const upper = page.upperRevision;
       const generation = page.generation;
+      const startRev = state.checkpoint.revision;
+      const totalToPull = Math.max(0, upper - startRev);
       for (;;) {
-        for (const change of page.changes) await this.#acceptChange(state, change, generation, "change", false);
+        for (const change of page.changes) {
+          if (totalToPull > 1) {
+            this.#options.onProgress?.({ phase: "pulling", done: Math.max(1, change.revision - startRev), total: totalToPull });
+          }
+          await this.#acceptChange(state, change, generation, "change", false);
+        }
         if (page.nextCursor === null) {
           if (state.checkpoint.revision !== upper) throw new IntegrityError("Change traversal ended before its upper revision");
           return;
@@ -367,6 +493,9 @@ export class Reconciler {
     while (snapshot.nextIndex < snapshot.entries.length) {
       const version = snapshot.entries[snapshot.nextIndex];
       if (!version) throw new IntegrityError("Missing snapshot entry");
+      if (snapshot.entries.length > 1) {
+        this.#options.onProgress?.({ phase: "pulling", done: snapshot.nextIndex + 1, total: snapshot.entries.length });
+      }
       await this.#acceptChange(state, version, snapshot.generation, "snapshot", snapshot.recovery);
     }
     const identified = new Set(snapshot.entries.map(({ fileId }) => fileId));
@@ -419,6 +548,23 @@ export class Reconciler {
       await this.#save(state);
       return;
     }
+    if (this.#options.filter) {
+      const decision = this.#options.filter.shouldSync(authenticated.path, version.kind === "delete" ? undefined : authenticated.plaintextBytes);
+      if (!decision.allowed) {
+        state.heads[version.fileId] = {
+          path: authenticated.path,
+          localPath: authenticated.path,
+          digest: version.kind === "delete" ? null : "filtered",
+          versionId: version.versionId,
+          revision: version.revision,
+          held: true,
+        };
+        this.#emitSkip(authenticated.path, decision.reason);
+        this.#advance(state, version, generation, mode);
+        await this.#save(state);
+        return;
+      }
+    }
     const bytes = await this.#download(version, authenticated);
     state.incoming = { bytes, version, generation, path: authenticated.path, digest: bytes === null ? null : await contentDigest(bytes),
       mode, recovery, previousBytes: [], conflicts: [], resolution: null };
@@ -451,6 +597,18 @@ export class Reconciler {
     }
     this.#options.interrupt?.("before_checkpoint");
     state.heads[entry.version.fileId] = entry.resolution;
+    if (entry.conflicts.length > 0) {
+      for (const conflict of entry.conflicts) {
+        this.#options.onEvent?.({ kind: "conflict", path: conflict.path, detail: conflict.purpose });
+      }
+    }
+    if (entry.version.kind === "delete") {
+      this.#options.onEvent?.({ kind: "delete", path: entry.path, detail: "remote" });
+    } else if (entry.version.kind === "rename") {
+      this.#options.onEvent?.({ kind: "rename", path: entry.path, detail: previousLocalPath ? `from ${previousLocalPath}` : "remote" });
+    } else {
+      this.#options.onEvent?.({ kind: "download", path: entry.resolution.localPath, ...(entry.bytes ? { bytes: entry.bytes.byteLength } : {}) });
+    }
     this.markDirty(entry.path);
     this.markDirty(entry.resolution.localPath);
     if (previousLocalPath !== undefined) this.markDirty(previousLocalPath);
@@ -475,6 +633,13 @@ export class Reconciler {
       const portable = this.#options.paths.inspect(localPath);
       if (portable.kind === "invalid") report(state, "unsupported", [localPath]);
       if (portable.kind !== "included") continue;
+      if (this.#options.filter) {
+        const decision = this.#options.filter.shouldSync(portable.path);
+        if (!decision.allowed) {
+          this.#emitSkip(portable.path, decision.reason);
+          continue;
+        }
+      }
       const entry = { localPath, path: portable.path, key: portable.key };
       const group = groups.get(entry.key);
       if (group) group.push(entry);
@@ -578,11 +743,25 @@ export class Reconciler {
   async #observeCandidate(state: JournalState, path: string, limits: VaultLimits) {
     const before = this.#options.vault.stat ? await this.#options.vault.stat(path) : null;
     const size = before?.size ?? await this.#options.vault.size?.(path) ?? 0;
+    if (this.#options.filter) {
+      const decision = this.#options.filter.shouldSync(path, size);
+      if (!decision.allowed) {
+        this.#emitSkip(path, decision.reason);
+        return null;
+      }
+    }
     if (size > limits.maxPlaintextFileBytes) {
       report(state, "unsupported", [path]);
       return null;
     }
     const observation = await observeFile(this.#options.vault, path);
+    if (observation && this.#options.filter) {
+      const decision = this.#options.filter.shouldSync(path, observation.bytes.byteLength);
+      if (!decision.allowed) {
+        this.#emitSkip(path, decision.reason);
+        return null;
+      }
+    }
     if (observation && observation.bytes.byteLength > limits.maxPlaintextFileBytes) {
       report(state, "unsupported", [path]);
       return null;
@@ -669,9 +848,9 @@ export class Reconciler {
     await this.#save(state);
   }
 
-  async #sendOutgoing(state: JournalState): Promise<boolean> {
+  async #sendOutgoing(state: JournalState): Promise<"advanced" | "queued" | "conflict"> {
     const work = state.outgoing;
-    if (!work) return true;
+    if (!work) return "advanced";
     if (work.generation !== state.checkpoint?.generation) throw new IntegrityError("Outgoing work belongs to a different generation");
     let result;
     try {
@@ -681,19 +860,42 @@ export class Reconciler {
       if (!(error instanceof ApiError) || !["revision_conflict", "name_conflict", "stale_operation"].includes(error.code)) throw error;
       state.outgoing = null;
       await this.#save(state);
-      return false;
+      return "conflict";
     }
-    const { revision, namespaceRevision: _namespace, committedAtMs: _committedAt, ...commit } = result.version;
+    const { revision, namespaceRevision, committedAtMs: _committedAt, ...commit } = result.version;
     if (result.generation !== work.generation || canonicalCommit(parseCommitRequest(commit)) !== canonicalCommit(work.request)) {
       throw new IntegrityError("Commit outcome does not match the pending request");
     }
-    if (work.request.kind !== "restore" && revision > state.checkpoint.revision) {
+    let outcome: "advanced" | "queued" = "queued";
+    if (work.request.kind !== "restore" && revision === state.checkpoint.revision + 1) {
+      const namespaceChanged = work.request.kind === "create" || work.request.kind === "rename" || work.request.kind === "delete";
+      if (namespaceRevision !== state.namespaceRevision + Number(namespaceChanged)) {
+        throw new IntegrityError("Commit outcome does not extend the recorded namespace base");
+      }
+      state.heads[work.request.fileId] = {
+        path: work.path, localPath: work.localPath, digest: work.digest,
+        versionId: work.request.versionId, revision, held: false,
+      };
+      state.checkpoint = { generation: result.generation, revision };
+      state.namespaceRevision = namespaceRevision;
+      outcome = "advanced";
+    } else if (work.request.kind !== "restore" && revision > state.checkpoint.revision) {
       state.receipts[work.request.operationId] = { versionId: work.request.versionId, fileId: work.request.fileId, revision,
         generation: result.generation, path: work.path, localPath: work.localPath, digest: work.digest };
     }
     if (work.intentId !== undefined) state.intents = state.intents.filter(({ id }) => id !== work.intentId);
+    const totalBytes = work.chunks.reduce((sum, chunk) => sum + chunk.bytes.byteLength, 0);
+    if (work.request.kind === "delete") {
+      this.#options.onEvent?.({ kind: "delete", path: work.path, detail: "local" });
+    } else if (work.request.kind === "rename") {
+      this.#options.onEvent?.({ kind: "rename", path: work.path, detail: "local" });
+    } else if (work.request.kind === "restore") {
+      this.#options.onEvent?.({ kind: "restore", path: work.path, detail: `rev ${work.request.restoredFromRevision}` });
+    } else {
+      this.#options.onEvent?.({ kind: "upload", path: work.path, bytes: totalBytes });
+    }
     state.outgoing = null;
     await this.#save(state);
-    return true;
+    return outcome;
   }
 }

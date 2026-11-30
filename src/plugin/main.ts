@@ -1,5 +1,8 @@
 import { FileSystemAdapter, Notice, Platform, Plugin, TFile } from "obsidian";
-import { ApiError, VaultApi, redeemDevice } from "../client/api.ts";
+import {
+  ApiError, VaultApi, fetchAuthParams, fetchRecoveryKey, listAccountDevices, loginWithPassword,
+  recoverAccountPassword, redeemDevice, revokeAccountDevice,
+} from "../client/api.ts";
 import type { VaultTransport } from "../client/api.ts";
 import { IntegrityError, VaultCrypto } from "../client/crypto.ts";
 import { SyncFilter, normalizeExcludedFolders } from "../client/filter.ts";
@@ -8,14 +11,16 @@ import type { Bytes } from "../client/journal.ts";
 import { PortablePaths } from "../client/paths.ts";
 import { Reconciler } from "../client/reconcile.ts";
 import type { DeletedFileEntry, SyncProgress } from "../client/reconcile.ts";
-import type { Device } from "../protocol/v1.ts";
+import type { AuthParamsResponse, AuthTotpBeginResponse, Device } from "../protocol/v1.ts";
 import { ActivityLog } from "./activity-log.ts";
 import { EncryptedIndexedJournal } from "./indexed-journal.ts";
 import {
   createPairingBundle, createRecoveryKit, decryptVaultName, defaultAttachmentFilters,
-  defaultConfigSyncOptions, deriveVaultKey, encryptVaultName, journalEncryptionKey, newVaultKey,
-  openRecoveryKit, parsePairingBundle, parseProfile, serviceOrigin, unlockDevice,
-  unwrapOwnerCredential, validatePassphrase, wrapDevice, wrapOwnerCredential,
+  defaultConfigSyncOptions, deriveAccountKeys, deriveVaultKey, encryptVaultName,
+  generateRecoveryCode, journalEncryptionKey, newVaultKey, normalizeRecoveryCode, openRecoveryKit,
+  parsePairingBundle, parseProfile, prepareAccountSetup, serviceOrigin, unlockDevice,
+  unwrapMasterKeyFromServer, unwrapOwnerCredential, validatePassphrase, wrapDevice,
+  wrapMasterKeyForServer, wrapOwnerCredential,
 } from "./key-wrap.ts";
 import type { AttachmentFilters, ConfigSyncOptions, DeviceProfile } from "./key-wrap.ts";
 import { ObsidianVault, leafPaths } from "./obsidian-vault.ts";
@@ -385,6 +390,143 @@ export default class CloudSyncPlugin extends Plugin {
     }
   }
 
+  async #buildPendingBind(input: {
+    origin: string;
+    passphrase: string;
+    deviceName: string;
+    stayUnlocked?: boolean;
+    preferredVaultId?: string;
+    ownerCredential?: string;
+    primaryId: string;
+    deviceId: string;
+    deviceCredential: string;
+    masterKey: Bytes;
+  }): Promise<PendingVaultBind> {
+    const { origin, passphrase, deviceName, primaryId, deviceId, deviceCredential, masterKey } = input;
+    const primaryApi = new VaultApi(origin, deviceCredential);
+    let remoteVaults: DecryptedVaultChoice[] = [];
+    try {
+      const { vaults } = await primaryApi.listVaults();
+      for (const item of vaults) {
+        const decrypted = item.encryptedName ? await decryptVaultName(masterKey, item.vaultId, item.encryptedName) : null;
+        remoteVaults.push({
+          vaultId: item.vaultId,
+          name: decrypted,
+          revision: item.revision,
+          blobBytes: item.blobBytes,
+          isPrimary: item.vaultId === primaryId,
+        });
+      }
+    } catch {
+      remoteVaults = [{
+        vaultId: primaryId,
+        name: null,
+        revision: 0,
+        blobBytes: 0,
+        isPrimary: true,
+      }];
+    }
+
+    const localVaultName = this.app.vault.getName();
+    const foldedLocal = localVaultName.trim().toLowerCase();
+    const matchedVault = remoteVaults.find((v) => v.name !== null && v.name.trim().toLowerCase() === foldedLocal) ?? null;
+    const preferredVault = input.preferredVaultId
+      ? remoteVaults.find((v) => v.vaultId === input.preferredVaultId) ?? null
+      : null;
+
+    let settled = false;
+    const cleanup = () => {
+      if (!settled) {
+        settled = true;
+        masterKey.fill(0);
+        this.#busy = false;
+      }
+    };
+
+    const confirm = async (choice: { kind: "existing"; vaultId: string; name: string } | { kind: "create"; name: string }) => {
+      if (settled) throw new Error("This vault binding session has already finished");
+      try {
+        let targetVaultId: string;
+        let vaultName: string;
+        const paths = new PortablePaths([this.app.vault.configDir], {
+          allowSafeConfigSync: true,
+          configDir: this.app.vault.configDir,
+        });
+
+        if (choice.kind === "create") {
+          targetVaultId = crypto.randomUUID();
+          vaultName = choice.name.trim() || localVaultName;
+          const encName = await encryptVaultName(masterKey, targetVaultId, vaultName);
+          await primaryApi.createVault(encName, targetVaultId);
+          const targetKey = await deriveVaultKey(masterKey, primaryId, targetVaultId);
+          try {
+            const verifier = await VaultCrypto.importKey(targetVaultId, targetKey, paths);
+            const targetApi = new VaultApi(origin, deviceCredential, undefined, targetVaultId);
+            await targetApi.confirmKey(await verifier.bootstrapProof(), true);
+          } finally {
+            targetKey.fill(0);
+          }
+        } else {
+          targetVaultId = choice.vaultId;
+          vaultName = choice.name.trim() || localVaultName;
+          const targetKey = await deriveVaultKey(masterKey, primaryId, targetVaultId);
+          try {
+            const verifier = await VaultCrypto.importKey(targetVaultId, targetKey, paths);
+            const targetApi = new VaultApi(
+              origin,
+              deviceCredential,
+              undefined,
+              targetVaultId === primaryId ? undefined : targetVaultId,
+            );
+            await targetApi.confirmKey(await verifier.bootstrapProof(), false);
+            const existingSummary = remoteVaults.find((v) => v.vaultId === targetVaultId);
+            if (existingSummary && existingSummary.name === null) {
+              const encName = await encryptVaultName(masterKey, targetVaultId, vaultName);
+              await primaryApi.updateVaultName(targetVaultId, encName).catch(() => {});
+            }
+          } finally {
+            targetKey.fill(0);
+          }
+        }
+
+        const ownerSecret = input.ownerCredential?.trim()
+          ? await wrapOwnerCredential(origin, passphrase, input.ownerCredential.trim())
+          : undefined;
+        const profile = await wrapDevice({
+          origin,
+          vaultId: targetVaultId,
+          primaryVaultId: primaryId,
+          vaultName,
+          deviceId,
+          deviceName,
+          localScope: this.#localScope(),
+          stayUnlocked: Boolean(input.stayUnlocked),
+          ...(ownerSecret ? { ownerSecret } : {}),
+        }, passphrase, masterKey, deviceCredential, null);
+        await this.#activate(profile, masterKey, deviceCredential, true);
+        if (input.stayUnlocked) {
+          await saveUnlockedSession(profile.deviceId, masterKey, deviceCredential).catch(() => {});
+        }
+        cleanup();
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+    };
+
+    return {
+      origin,
+      localVaultName,
+      deviceName,
+      primaryVaultId: primaryId,
+      matchedVault,
+      preferredVault,
+      vaults: remoteVaults,
+      confirm,
+      cancel: cleanup,
+    };
+  }
+
   async inspectExistingForBind(input: {
     origin: string;
     invitation: string;
@@ -410,135 +552,237 @@ export default class CloudSyncPlugin extends Plugin {
         masterKey.fill(0);
         throw new Error("The recovery kit belongs to a different service");
       }
-      const primaryId = registration.vaultId;
-      const primaryApi = new VaultApi(origin, registration.deviceCredential);
-      let remoteVaults: DecryptedVaultChoice[] = [];
-      try {
-        const { vaults } = await primaryApi.listVaults();
-        for (const item of vaults) {
-          const decrypted = item.encryptedName ? await decryptVaultName(masterKey, item.vaultId, item.encryptedName) : null;
-          remoteVaults.push({
-            vaultId: item.vaultId,
-            name: decrypted,
-            revision: item.revision,
-            blobBytes: item.blobBytes,
-            isPrimary: item.vaultId === primaryId,
-          });
-        }
-      } catch {
-        // Older single-vault server without /v1/vaults
-        remoteVaults = [{
-          vaultId: primaryId,
-          name: null,
-          revision: 0,
-          blobBytes: 0,
-          isPrimary: true,
-        }];
-      }
-
-      const localVaultName = this.app.vault.getName();
-      const foldedLocal = localVaultName.trim().toLowerCase();
-      const matchedVault = remoteVaults.find((v) => v.name !== null && v.name.trim().toLowerCase() === foldedLocal) ?? null;
-      const preferredVault = input.preferredVaultId
-        ? remoteVaults.find((v) => v.vaultId === input.preferredVaultId) ?? null
-        : null;
-
-      let settled = false;
-      const cleanup = () => {
-        if (!settled) {
-          settled = true;
-          masterKey.fill(0);
-          this.#busy = false;
-        }
-      };
-
-      const confirm = async (choice: { kind: "existing"; vaultId: string; name: string } | { kind: "create"; name: string }) => {
-        if (settled) throw new Error("This vault binding session has already finished");
-        try {
-          let targetVaultId: string;
-          let vaultName: string;
-          const paths = new PortablePaths([this.app.vault.configDir], {
-            allowSafeConfigSync: true,
-            configDir: this.app.vault.configDir,
-          });
-
-          if (choice.kind === "create") {
-            targetVaultId = crypto.randomUUID();
-            vaultName = choice.name.trim() || localVaultName;
-            const encName = await encryptVaultName(masterKey, targetVaultId, vaultName);
-            await primaryApi.createVault(encName, targetVaultId);
-            const targetKey = await deriveVaultKey(masterKey, primaryId, targetVaultId);
-            try {
-              const verifier = await VaultCrypto.importKey(targetVaultId, targetKey, paths);
-              const targetApi = new VaultApi(origin, registration.deviceCredential, undefined, targetVaultId);
-              await targetApi.confirmKey(await verifier.bootstrapProof(), true);
-            } finally {
-              targetKey.fill(0);
-            }
-          } else {
-            targetVaultId = choice.vaultId;
-            vaultName = choice.name.trim() || localVaultName;
-            const targetKey = await deriveVaultKey(masterKey, primaryId, targetVaultId);
-            try {
-              const verifier = await VaultCrypto.importKey(targetVaultId, targetKey, paths);
-              const targetApi = new VaultApi(
-                origin,
-                registration.deviceCredential,
-                undefined,
-                targetVaultId === primaryId ? undefined : targetVaultId,
-              );
-              await targetApi.confirmKey(await verifier.bootstrapProof(), false);
-              // If the existing remote vault had no encrypted name yet, label it now!
-              const existingSummary = remoteVaults.find((v) => v.vaultId === targetVaultId);
-              if (existingSummary && existingSummary.name === null) {
-                const encName = await encryptVaultName(masterKey, targetVaultId, vaultName);
-                await primaryApi.updateVaultName(targetVaultId, encName).catch(() => {});
-              }
-            } finally {
-              targetKey.fill(0);
-            }
-          }
-
-          const ownerSecret = input.ownerCredential?.trim()
-            ? await wrapOwnerCredential(origin, input.passphrase, input.ownerCredential.trim())
-            : undefined;
-          const profile = await wrapDevice({
-            origin,
-            vaultId: targetVaultId,
-            primaryVaultId: primaryId,
-            vaultName,
-            deviceId: registration.deviceId,
-            deviceName,
-            localScope: this.#localScope(),
-            stayUnlocked: Boolean(input.stayUnlocked),
-            ...(ownerSecret ? { ownerSecret } : {}),
-          }, input.passphrase, masterKey, registration.deviceCredential, null);
-          await this.#activate(profile, masterKey, registration.deviceCredential, true);
-          if (input.stayUnlocked) {
-            await saveUnlockedSession(profile.deviceId, masterKey, registration.deviceCredential).catch(() => {});
-          }
-          cleanup();
-        } catch (error) {
-          cleanup();
-          throw error;
-        }
-      };
-
-      return {
+      return await this.#buildPendingBind({
         origin,
-        localVaultName,
+        passphrase: input.passphrase,
         deviceName,
-        primaryVaultId: primaryId,
-        matchedVault,
-        preferredVault,
-        vaults: remoteVaults,
-        confirm,
-        cancel: cleanup,
-      };
+        ...(input.stayUnlocked !== undefined ? { stayUnlocked: input.stayUnlocked } : {}),
+        ...(input.preferredVaultId ? { preferredVaultId: input.preferredVaultId } : {}),
+        ...(input.ownerCredential ? { ownerCredential: input.ownerCredential } : {}),
+        primaryId: registration.vaultId,
+        deviceId: registration.deviceId,
+        deviceCredential: registration.deviceCredential,
+        masterKey,
+      });
     } catch (error) {
       this.#busy = false;
       throw error;
     }
+  }
+
+  async getAccountParams(rawOrigin?: string): Promise<AuthParamsResponse> {
+    const origin = serviceOrigin(rawOrigin ?? this.#profile?.origin ?? "");
+    return fetchAuthParams(origin);
+  }
+
+  async inspectLoginForBind(input: {
+    origin: string;
+    password: string;
+    totpCode?: string;
+    deviceName?: string;
+    stayUnlocked?: boolean;
+  }): Promise<PendingVaultBind> {
+    if (this.#profile !== null || this.#profileInvalid || this.#busy) {
+      throw new Error("This vault already has a CloudSync profile or setup is in progress");
+    }
+    this.#busy = true;
+    try {
+      const origin = serviceOrigin(input.origin);
+      const deviceName = (input.deviceName ?? "").trim() || defaultDeviceName();
+      const params = await fetchAuthParams(origin);
+      if (!params.configured || !params.authSalt) {
+        throw new Error("Password login is not enabled on this server yet. Enable it from an already-connected device or set up with an invitation.");
+      }
+      if (params.totpRequired && !input.totpCode?.trim()) {
+        throw new Error("Enter your 6-digit 2FA code");
+      }
+      const { authSecret, wrapKey } = await deriveAccountKeys(input.password, params.authSalt);
+      const login = await loginWithPassword(origin, {
+        authSecret,
+        ...(input.totpCode?.trim() ? { totpCode: input.totpCode.trim() } : {}),
+        deviceName,
+      });
+      const masterKey = await unwrapMasterKeyFromServer(login.wrappedMasterKey, login.vaultId, wrapKey, "account");
+      return await this.#buildPendingBind({
+        origin,
+        passphrase: input.password,
+        deviceName,
+        ...(input.stayUnlocked !== undefined ? { stayUnlocked: input.stayUnlocked } : {}),
+        primaryId: login.vaultId,
+        deviceId: login.deviceId,
+        deviceCredential: login.deviceCredential,
+        masterKey,
+      });
+    } catch (error) {
+      this.#busy = false;
+      throw error;
+    }
+  }
+
+  async recoverAccountAndBind(input: {
+    origin: string;
+    recoveryCode: string;
+    newPassword: string;
+    totpCode?: string;
+    deviceName?: string;
+    stayUnlocked?: boolean;
+  }): Promise<PendingVaultBind> {
+    if (this.#profile !== null || this.#profileInvalid || this.#busy) {
+      throw new Error("This vault already has a CloudSync profile or setup is in progress");
+    }
+    this.#busy = true;
+    try {
+      const origin = serviceOrigin(input.origin);
+      validatePassphrase(input.newPassword);
+      const deviceName = (input.deviceName ?? "").trim() || defaultDeviceName();
+      const normalizedCode = normalizeRecoveryCode(input.recoveryCode);
+      const params = await fetchAuthParams(origin);
+      if (!params.configured || !params.recoverySalt) {
+        throw new Error("Account recovery is not configured on this server");
+      }
+      if (params.totpRequired && !input.totpCode?.trim()) {
+        throw new Error("Enter your 6-digit 2FA code");
+      }
+      const recoveryKeys = await deriveAccountKeys(normalizedCode, params.recoverySalt);
+      const bundle = await fetchRecoveryKey(origin, {
+        recoveryAuthSecret: recoveryKeys.authSecret,
+        ...(input.totpCode?.trim() ? { totpCode: input.totpCode.trim() } : {}),
+      });
+      const masterKey = await unwrapMasterKeyFromServer(bundle.recoveryWrappedKey, bundle.vaultId, recoveryKeys.wrapKey, "recovery");
+      const newPassKeys = await deriveAccountKeys(input.newPassword);
+      const newWrappedMasterKey = await wrapMasterKeyForServer(masterKey, bundle.vaultId, newPassKeys.wrapKey, "account");
+      const redeemed = await recoverAccountPassword(origin, {
+        recoveryAuthSecret: recoveryKeys.authSecret,
+        ...(input.totpCode?.trim() ? { totpCode: input.totpCode.trim() } : {}),
+        authSalt: newPassKeys.salt,
+        authSecret: newPassKeys.authSecret,
+        wrappedMasterKey: newWrappedMasterKey,
+        deviceName,
+      });
+      return await this.#buildPendingBind({
+        origin,
+        passphrase: input.newPassword,
+        deviceName,
+        ...(input.stayUnlocked !== undefined ? { stayUnlocked: input.stayUnlocked } : {}),
+        primaryId: redeemed.vaultId,
+        deviceId: redeemed.deviceId,
+        deviceCredential: redeemed.deviceCredential,
+        masterKey,
+      });
+    } catch (error) {
+      this.#busy = false;
+      throw error;
+    }
+  }
+
+  async setupAccountLogin(password: string): Promise<{ recoveryCode: string }> {
+    const session = this.#session;
+    const profile = this.#profile;
+    if (!session || !profile) throw new Error("Unlock CloudSync first");
+    const primaryVaultId = profile.primaryVaultId ?? profile.vaultId;
+    const { recoveryCode, setup } = await prepareAccountSetup(session.masterKey, primaryVaultId, password);
+    await session.primaryApi.setupAccount(setup);
+    this.activityLog.record({ kind: "info", detail: "Account password login enabled" });
+    this.#notifyStatusListeners();
+    return { recoveryCode };
+  }
+
+  async changeAccountPassword(newPassword: string, totpCode?: string, regenerateRecoveryCode = false): Promise<{ recoveryCode?: string }> {
+    const session = this.#session;
+    const profile = this.#profile;
+    if (!session || !profile) throw new Error("Unlock CloudSync first");
+    validatePassphrase(newPassword);
+    const primaryVaultId = profile.primaryVaultId ?? profile.vaultId;
+    const passKeys = await deriveAccountKeys(newPassword);
+    const wrappedMasterKey = await wrapMasterKeyForServer(session.masterKey, primaryVaultId, passKeys.wrapKey, "account");
+    let recoveryCode: string | undefined;
+    let recoveryPatch: { recoverySalt: string; recoveryAuthSecret: string; recoveryWrappedKey: string } | undefined;
+    if (regenerateRecoveryCode) {
+      recoveryCode = generateRecoveryCode();
+      const recKeys = await deriveAccountKeys(normalizeRecoveryCode(recoveryCode));
+      recoveryPatch = {
+        recoverySalt: recKeys.salt,
+        recoveryAuthSecret: recKeys.authSecret,
+        recoveryWrappedKey: await wrapMasterKeyForServer(session.masterKey, primaryVaultId, recKeys.wrapKey, "recovery"),
+      };
+    }
+    await session.primaryApi.updateAccountPassword({
+      authSalt: passKeys.salt,
+      authSecret: passKeys.authSecret,
+      wrappedMasterKey,
+      ...(totpCode?.trim() ? { totpCode: totpCode.trim() } : {}),
+      ...(recoveryPatch ?? {}),
+    });
+    // Also re-wrap the local device profile with the new password so local unlock matches
+    const updatedProfile = await wrapDevice({
+      origin: profile.origin,
+      vaultId: profile.vaultId,
+      ...(profile.primaryVaultId ? { primaryVaultId: profile.primaryVaultId } : {}),
+      ...(profile.vaultName ? { vaultName: profile.vaultName } : {}),
+      deviceId: profile.deviceId,
+      ...(profile.deviceName ? { deviceName: profile.deviceName } : {}),
+      localScope: profile.localScope,
+      ...(profile.stayUnlocked !== undefined ? { stayUnlocked: profile.stayUnlocked } : {}),
+      ...(profile.ownerSecret !== undefined ? { ownerSecret: profile.ownerSecret } : {}),
+      ...(profile.excludedFolders ? { excludedFolders: profile.excludedFolders } : {}),
+      ...(profile.filters ? { filters: profile.filters } : {}),
+      ...(profile.configSync ? { configSync: profile.configSync } : {}),
+    }, newPassword, session.masterKey, session.credential, profile.recoveryKit);
+    await this.saveData(updatedProfile);
+    this.#profile = updatedProfile;
+    this.activityLog.record({ kind: "info", detail: "Account password updated" });
+    return recoveryCode ? { recoveryCode } : {};
+  }
+
+  async beginTotpSetup(): Promise<AuthTotpBeginResponse> {
+    const session = this.#session;
+    if (!session) throw new Error("Unlock CloudSync first");
+    return session.primaryApi.beginTotp();
+  }
+
+  async confirmTotpSetup(code: string): Promise<void> {
+    const session = this.#session;
+    if (!session) throw new Error("Unlock CloudSync first");
+    await session.primaryApi.confirmTotp(code.trim());
+    this.activityLog.record({ kind: "info", detail: "2FA (TOTP) enabled" });
+    this.#notifyStatusListeners();
+  }
+
+  async disableTotp(password: string, totpCode: string): Promise<void> {
+    const session = this.#session;
+    const profile = this.#profile;
+    if (!session || !profile) throw new Error("Unlock CloudSync first");
+    const params = await fetchAuthParams(profile.origin);
+    if (!params.configured || !params.authSalt) throw new Error("Account login is not configured");
+    const { authSecret } = await deriveAccountKeys(password, params.authSalt);
+    await session.primaryApi.disableTotp({ authSecret, totpCode: totpCode.trim() });
+    this.activityLog.record({ kind: "info", detail: "2FA (TOTP) disabled" });
+    this.#notifyStatusListeners();
+  }
+
+  async listDevicesWithPassword(password: string, totpCode?: string): Promise<Device[]> {
+    const profile = this.#profile;
+    if (!profile) throw new Error("Set up a device first");
+    const params = await fetchAuthParams(profile.origin);
+    if (!params.configured || !params.authSalt) throw new Error("Account login is not configured on this server");
+    const { authSecret } = await deriveAccountKeys(password, params.authSalt);
+    const { devices } = await listAccountDevices(profile.origin, {
+      authSecret,
+      ...(totpCode?.trim() ? { totpCode: totpCode.trim() } : {}),
+    });
+    return devices;
+  }
+
+  async revokeDeviceWithPassword(deviceId: string, password: string, totpCode?: string): Promise<void> {
+    const profile = this.#profile;
+    if (!profile) throw new Error("Set up a device first");
+    const params = await fetchAuthParams(profile.origin);
+    if (!params.configured || !params.authSalt) throw new Error("Account login is not configured on this server");
+    const { authSecret } = await deriveAccountKeys(password, params.authSalt);
+    await revokeAccountDevice(profile.origin, deviceId, {
+      authSecret,
+      ...(totpCode?.trim() ? { totpCode: totpCode.trim() } : {}),
+    });
   }
 
   async unlock(passphrase: string, rememberSession?: boolean): Promise<void> {
