@@ -1,0 +1,20 @@
+{
+  "name": "cloudsync-cloudflare",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "dry-run": "wrangler deploy --dry-run --outdir dist",
+    "test:conformance": "CLOUDSYNC_SERVICE_FIXTURE=cloudflare/test-fixture.ts node --test --test-timeout=60000 ../tests/service.conformance.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261127.1",
+    "wrangler": "^4.0.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261127.1": true
+  }
+}
