@@ -1,11 +1,11 @@
 import { protocolDefaults } from "../../src/protocol/v1.ts";
 import type {
   ChangePage, ChangeQuery, CommitRequest, CommitResponse, Device, PageQuery,
-  SnapshotPage, VaultLimits, VersionDescriptor, VersionsPage,
+  SnapshotPage, VaultLimits, VaultSummary, VersionDescriptor, VersionsPage,
 } from "../../src/protocol/v1.ts";
 import { ProtocolError, parseCommitResponse, parseLimits, parseVersionDescriptor } from "../../src/protocol/validation.ts";
 import { newSecret } from "../../src/server/crypto.ts";
-import type { Authority, BlobObject, StagedBlob, VaultIdentity, VaultStore } from "../../src/server/stores.ts";
+import type { AccountRecord, Authority, BlobObject, StagedBlob, VaultIdentity, VaultStore } from "../../src/server/stores.ts";
 
 interface VaultState extends VaultIdentity {
   revision: number;
@@ -32,7 +32,7 @@ type CursorState = (
 ) & { expiresAt: number };
 
 const schemaStatements = [
-  `CREATE TABLE IF NOT EXISTS meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), schema_version INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), schema_version INTEGER NOT NULL, blob_prefix TEXT, primary_do TEXT)`,
   `CREATE TABLE IF NOT EXISTS vault (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     vault_id TEXT NOT NULL,
@@ -42,7 +42,9 @@ const schemaStatements = [
     revision INTEGER NOT NULL DEFAULT 0,
     namespace_revision INTEGER NOT NULL DEFAULT 0,
     last_backup_at INTEGER,
-    blob_bytes INTEGER NOT NULL DEFAULT 0 CHECK (blob_bytes >= 0)
+    blob_bytes INTEGER NOT NULL DEFAULT 0 CHECK (blob_bytes >= 0),
+    encrypted_name TEXT,
+    created_at INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE TABLE IF NOT EXISTS invitations (
     verifier TEXT PRIMARY KEY,
@@ -55,7 +57,31 @@ const schemaStatements = [
     enrolled_at INTEGER NOT NULL,
     revoked_at INTEGER,
     observed_revision INTEGER,
-    key_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (key_confirmed IN (0, 1))
+    key_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (key_confirmed IN (0, 1)),
+    device_name TEXT,
+    last_seen_at INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS registry (
+    vault_id TEXT PRIMARY KEY,
+    encrypted_name TEXT,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS confirmed_devices (
+    device_id TEXT PRIMARY KEY
+  )`,
+  `CREATE TABLE IF NOT EXISTS account (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    auth_salt TEXT NOT NULL,
+    auth_verifier TEXT NOT NULL,
+    wrapped_master_key TEXT NOT NULL,
+    recovery_salt TEXT NOT NULL,
+    recovery_verifier TEXT NOT NULL,
+    recovery_wrapped_key TEXT NOT NULL,
+    totp_secret TEXT,
+    totp_pending_secret TEXT,
+    totp_enabled INTEGER NOT NULL DEFAULT 0 CHECK (totp_enabled IN (0, 1)),
+    totp_last_step INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS blobs (
     id TEXT PRIMARY KEY,
@@ -119,7 +145,7 @@ const schemaStatements = [
 const blobColumns = "id, object_key AS objectKey, size AS ciphertextBytes, digest, state, lease_until AS leaseUntil";
 const minute = 60_000;
 const defaultQuota = 9 * 1024 ** 3;
-const schemaVersion = 3;
+const schemaVersion = 5;
 
 function fromDatabase<T>(value: string, parse: (value: unknown) => T): T {
   try {
@@ -143,6 +169,7 @@ export class DurableObjectVaultStore implements VaultStore {
   readonly #storage: DurableObjectStorage;
   readonly #sql: SqlStorage;
   readonly #requests = new Map<string, { resetsAt: number; count: number }>();
+  readonly #lastSeenCache = new Map<string, number>();
   #available = true;
 
   constructor(storage: DurableObjectStorage, limits: Partial<VaultLimits> = {}) {
@@ -166,6 +193,16 @@ export class DurableObjectVaultStore implements VaultStore {
       const current = this.#get<{ schemaVersion: number }>("SELECT schema_version AS schemaVersion FROM meta WHERE singleton = 1");
       if (!current) {
         this.#sql.exec("INSERT INTO meta(singleton, schema_version) VALUES (1, ?)", schemaVersion);
+      } else if (current.schemaVersion === 3 || current.schemaVersion === 4) {
+        if (current.schemaVersion === 3) {
+          this.#sql.exec("ALTER TABLE meta ADD COLUMN blob_prefix TEXT");
+          this.#sql.exec("ALTER TABLE meta ADD COLUMN primary_do TEXT");
+          this.#sql.exec("ALTER TABLE vault ADD COLUMN encrypted_name TEXT");
+          this.#sql.exec("ALTER TABLE vault ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
+          this.#sql.exec("ALTER TABLE devices ADD COLUMN device_name TEXT");
+          this.#sql.exec("ALTER TABLE devices ADD COLUMN last_seen_at INTEGER");
+        }
+        this.#sql.exec("UPDATE meta SET schema_version = ? WHERE singleton = 1", schemaVersion);
       } else if (current.schemaVersion !== schemaVersion) {
         throw new Error("Unsupported vault database schema");
       }
@@ -206,7 +243,19 @@ export class DurableObjectVaultStore implements VaultStore {
     return state;
   }
 
-  ensureProvisioned(ownerVerifier: string): VaultIdentity {
+  secondaryConfig(): { blobPrefix: string | null; primaryDo: string | null } {
+    const row = this.#get<{ blobPrefix: string | null; primaryDo: string | null }>(
+      "SELECT blob_prefix AS blobPrefix, primary_do AS primaryDo FROM meta WHERE singleton = 1");
+    return row ?? { blobPrefix: null, primaryDo: null };
+  }
+
+  setSecondaryConfig(blobPrefix: string, primaryDo: string): void {
+    this.#transaction(() => {
+      this.#run("UPDATE meta SET blob_prefix = ?, primary_do = ? WHERE singleton = 1", blobPrefix, primaryDo);
+    });
+  }
+
+  ensureProvisioned(ownerVerifier: string, vaultId?: string, encryptedName: string | null = null): VaultIdentity {
     return this.#transaction(() => {
       const existing = this.#get<{ vaultId: string; generation: string; ownerVerifier: string }>(
         "SELECT vault_id AS vaultId, generation, owner_verifier AS ownerVerifier FROM vault WHERE singleton = 1");
@@ -216,15 +265,59 @@ export class DurableObjectVaultStore implements VaultStore {
         }
         return { vaultId: existing.vaultId, generation: existing.generation };
       }
-      const vaultId = crypto.randomUUID();
+      const id = vaultId ?? crypto.randomUUID();
       const generation = crypto.randomUUID();
-      this.#run("INSERT INTO vault(singleton, vault_id, generation, owner_verifier) VALUES (1, ?, ?, ?)", vaultId, generation, ownerVerifier);
-      return { vaultId, generation };
+      this.#run("INSERT INTO vault(singleton, vault_id, generation, owner_verifier, encrypted_name, created_at) VALUES (1, ?, ?, ?, ?, ?)",
+        id, generation, ownerVerifier, encryptedName, Date.now());
+      return { vaultId: id, generation };
     });
   }
 
   checkReady(): void {
     this.#state();
+  }
+
+  headRevision(): { revision: number; generation: string } {
+    const { revision, generation } = this.#state();
+    return { revision, generation };
+  }
+
+  vaultSummary(): VaultSummary {
+    this.#assertAvailable();
+    const row = this.#get<{
+      vaultId: string; generation: string; encryptedName: string | null;
+      createdAtMs: number; revision: number; blobBytes: number;
+    }>(`SELECT vault_id AS vaultId, generation, encrypted_name AS encryptedName, created_at AS createdAtMs,
+      revision, blob_bytes AS blobBytes FROM vault WHERE singleton = 1`);
+    if (!row) throw new Error("Vault owner has not been provisioned");
+    return row;
+  }
+
+  setEncryptedName(encryptedName: string): VaultSummary {
+    return this.#transaction(() => {
+      this.#state();
+      this.#run("UPDATE vault SET encrypted_name = ? WHERE singleton = 1", encryptedName);
+      return this.vaultSummary();
+    });
+  }
+
+  listRegisteredVaultIds(): { vaultId: string; encryptedName: string | null; createdAtMs: number }[] {
+    this.#assertAvailable();
+    return this.#all<{ vaultId: string; encryptedName: string | null; createdAtMs: number }>(
+      "SELECT vault_id AS vaultId, encrypted_name AS encryptedName, created_at AS createdAtMs FROM registry ORDER BY created_at, vault_id");
+  }
+
+  registerVault(vaultId: string, encryptedName: string, createdAtMs: number): void {
+    this.#transaction(() => {
+      this.#run(`INSERT INTO registry(vault_id, encrypted_name, created_at) VALUES (?, ?, ?)
+        ON CONFLICT(vault_id) DO UPDATE SET encrypted_name = excluded.encrypted_name`, vaultId, encryptedName, createdAtMs);
+    });
+  }
+
+  isDeviceKeyConfirmed(deviceId: string): boolean {
+    this.#assertAvailable();
+    return Boolean(this.#get("SELECT 1 AS ok FROM confirmed_devices WHERE device_id = ?", deviceId) ||
+      this.#get("SELECT 1 AS ok FROM devices WHERE id = ? AND key_confirmed = 1 AND revoked_at IS NULL", deviceId));
   }
 
   recordCheckpointHint(deviceId: string, revision: number): void {
@@ -238,7 +331,14 @@ export class DurableObjectVaultStore implements VaultStore {
     if (this.#get("SELECT 1 AS ok FROM vault WHERE owner_verifier = ?", verifier)) return { kind: "owner" };
     const device = this.#get<{ id: string; confirmed: number }>(
       "SELECT id, key_confirmed AS confirmed FROM devices WHERE verifier = ? AND revoked_at IS NULL", verifier);
-    return device ? { kind: "device", deviceId: device.id, keyConfirmed: device.confirmed === 1 } : null;
+    if (!device) return null;
+    const now = Date.now();
+    const last = this.#lastSeenCache.get(device.id) ?? 0;
+    if (now - last >= minute) {
+      this.#lastSeenCache.set(device.id, now);
+      this.#run("UPDATE devices SET last_seen_at = ? WHERE id = ?", now, device.id);
+    }
+    return { kind: "device", deviceId: device.id, keyConfirmed: device.confirmed === 1 };
   }
 
   recordRequest(bucket: string, now: number, requestsPerMinute: number): number | null {
@@ -269,21 +369,100 @@ export class DurableObjectVaultStore implements VaultStore {
     });
   }
 
-  redeemInvitation(invitationVerifier: string, deviceId: string, deviceVerifier: string, now: number): VaultIdentity {
+  redeemInvitation(invitationVerifier: string, deviceId: string, deviceVerifier: string, now: number, deviceName?: string): VaultIdentity {
     return this.#transaction(() => {
       const { vaultId, generation } = this.#state();
       const existing = this.#get<{ verifier: string }>(
         "SELECT verifier FROM invitations WHERE verifier = ? AND expires_at > ?", invitationVerifier, now);
       if (!existing) throw new ProtocolError("invitation_invalid");
       this.#run("DELETE FROM invitations WHERE verifier = ?", invitationVerifier);
-      this.#run("INSERT INTO devices(id, verifier, enrolled_at) VALUES (?, ?, ?)", deviceId, deviceVerifier, now);
+      this.#run("INSERT INTO devices(id, verifier, enrolled_at, device_name, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+        deviceId, deviceVerifier, now, deviceName ?? null, now);
       return { vaultId, generation };
     });
   }
 
-  confirmDeviceKey(deviceId: string, proofVerifier: string, initialize: boolean): void {
+  enrollDirectDevice(deviceId: string, deviceVerifier: string, now: number, deviceName?: string): VaultIdentity {
+    return this.#transaction(() => {
+      const { vaultId, generation } = this.#state();
+      this.#run("INSERT INTO devices(id, verifier, enrolled_at, device_name, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+        deviceId, deviceVerifier, now, deviceName ?? null, now);
+      return { vaultId, generation };
+    });
+  }
+
+  getAccount(): AccountRecord | null {
+    this.#assertAvailable();
+    const row = this.#get<{
+      authSalt: string; authVerifier: string; wrappedMasterKey: string;
+      recoverySalt: string; recoveryVerifier: string; recoveryWrappedKey: string;
+      totpSecret: string | null; totpPendingSecret: string | null;
+      totpEnabled: number; totpLastStep: number; updatedAtMs: number;
+    }>(`SELECT auth_salt AS authSalt, auth_verifier AS authVerifier, wrapped_master_key AS wrappedMasterKey,
+      recovery_salt AS recoverySalt, recovery_verifier AS recoveryVerifier, recovery_wrapped_key AS recoveryWrappedKey,
+      totp_secret AS totpSecret, totp_pending_secret AS totpPendingSecret,
+      totp_enabled AS totpEnabled, totp_last_step AS totpLastStep, updated_at AS updatedAtMs
+      FROM account WHERE singleton = 1`);
+    if (!row) return null;
+    return { ...row, totpEnabled: row.totpEnabled === 1 };
+  }
+
+  saveAccount(account: AccountRecord): void {
     this.#transaction(() => {
-      if (!this.#get("SELECT 1 AS ok FROM devices WHERE id = ? AND revoked_at IS NULL", deviceId)) throw new ProtocolError("unauthenticated");
+      this.#state();
+      this.#run(`INSERT INTO account(
+          singleton, auth_salt, auth_verifier, wrapped_master_key,
+          recovery_salt, recovery_verifier, recovery_wrapped_key,
+          totp_secret, totp_pending_secret, totp_enabled, totp_last_step, updated_at
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(singleton) DO UPDATE SET
+          auth_salt = excluded.auth_salt,
+          auth_verifier = excluded.auth_verifier,
+          wrapped_master_key = excluded.wrapped_master_key,
+          recovery_salt = excluded.recovery_salt,
+          recovery_verifier = excluded.recovery_verifier,
+          recovery_wrapped_key = excluded.recovery_wrapped_key,
+          totp_secret = excluded.totp_secret,
+          totp_pending_secret = excluded.totp_pending_secret,
+          totp_enabled = excluded.totp_enabled,
+          totp_last_step = excluded.totp_last_step,
+          updated_at = excluded.updated_at`,
+        account.authSalt, account.authVerifier, account.wrappedMasterKey,
+        account.recoverySalt, account.recoveryVerifier, account.recoveryWrappedKey,
+        account.totpSecret, account.totpPendingSecret, account.totpEnabled ? 1 : 0,
+        account.totpLastStep, account.updatedAtMs);
+    });
+  }
+
+  setTotpPending(secret: string, now: number): void {
+    this.#transaction(() => {
+      this.#run("UPDATE account SET totp_pending_secret = ?, updated_at = ? WHERE singleton = 1", secret, now);
+    });
+  }
+
+  enableTotp(secret: string, lastStep: number, now: number): void {
+    this.#transaction(() => {
+      this.#run("UPDATE account SET totp_secret = ?, totp_pending_secret = NULL, totp_enabled = 1, totp_last_step = ?, updated_at = ? WHERE singleton = 1",
+        secret, lastStep, now);
+    });
+  }
+
+  disableTotp(now: number): void {
+    this.#transaction(() => {
+      this.#run("UPDATE account SET totp_secret = NULL, totp_pending_secret = NULL, totp_enabled = 0, totp_last_step = 0, updated_at = ? WHERE singleton = 1", now);
+    });
+  }
+
+  recordTotpStep(step: number): void {
+    this.#assertAvailable();
+    this.#run("UPDATE account SET totp_last_step = MAX(totp_last_step, ?) WHERE singleton = 1", step);
+  }
+
+  confirmDeviceKey(deviceId: string, proofVerifier: string, initialize: boolean, delegated = false): void {
+    this.#transaction(() => {
+      if (!delegated && !this.#get("SELECT 1 AS ok FROM devices WHERE id = ? AND revoked_at IS NULL", deviceId)) {
+        throw new ProtocolError("unauthenticated");
+      }
       const vault = this.#get<{ proof: string | null; revision: number }>(
         "SELECT key_proof_verifier AS proof, revision FROM vault WHERE singleton = 1");
       if (!vault) throw new ProtocolError("unavailable");
@@ -294,14 +473,27 @@ export class DurableObjectVaultStore implements VaultStore {
       } else if (vault.proof !== proofVerifier) {
         throw new ProtocolError("key_conflict");
       }
-      this.#run("UPDATE devices SET key_confirmed = 1 WHERE id = ?", deviceId);
+      if (delegated) {
+        this.#run("INSERT OR IGNORE INTO confirmed_devices(device_id) VALUES (?)", deviceId);
+      } else {
+        this.#run("UPDATE devices SET key_confirmed = 1 WHERE id = ?", deviceId);
+      }
     });
   }
 
   listDevices(): Device[] {
     this.#assertAvailable();
-    return this.#all<Device & Record<string, SqlStorageValue>>(
-      "SELECT id AS deviceId, enrolled_at AS enrolledAtMs, revoked_at AS revokedAtMs FROM devices ORDER BY enrolled_at, id");
+    const rows = this.#all<{
+      deviceId: string; enrolledAtMs: number; revokedAtMs: number | null;
+      deviceName: string | null; lastSeenAtMs: number | null;
+    }>("SELECT id AS deviceId, enrolled_at AS enrolledAtMs, revoked_at AS revokedAtMs, device_name AS deviceName, last_seen_at AS lastSeenAtMs FROM devices ORDER BY enrolled_at, id");
+    return rows.map((row) => ({
+      deviceId: row.deviceId,
+      enrolledAtMs: row.enrolledAtMs,
+      revokedAtMs: row.revokedAtMs,
+      ...(row.deviceName !== null ? { deviceName: row.deviceName } : {}),
+      ...(row.lastSeenAtMs !== null ? { lastSeenAtMs: row.lastSeenAtMs } : {}),
+    }));
   }
 
   revokeDevice(deviceId: string, now: number): void {
