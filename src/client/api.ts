@@ -1,14 +1,15 @@
 import { endpoints } from "../protocol/v1.ts";
 import type {
-  AuthCredentialRequest, AuthLoginRequest, AuthPasswordRequest, AuthRecoverRequest,
-  AuthRecoveryKeyRequest, AuthSetupRequest, AuthTotpDisableRequest, CommitRequest,
-  ErrorCode, ErrorResponse,
+  AdminInviteRequest, AdminUpdateUserRequest, AuthCredentialRequest, AuthLoginRequest,
+  AuthPasswordRequest, AuthRecoverRequest, AuthRecoveryKeyRequest, AuthSetupRequest,
+  AuthTotpDisableRequest, CommitRequest, ErrorCode, ErrorResponse, UserSignupRequest,
 } from "../protocol/v1.ts";
 import {
-  isId, isSecret, parseAuthLoginResponse, parseAuthParamsResponse, parseAuthRecoveryKeyResponse,
+  isId, isSecret, isUsername, normalizeUsername, parseAdminInviteResponse, parseAdminUserSummary,
+  parseAdminUsersResponse, parseAuthLoginResponse, parseAuthParamsResponse, parseAuthRecoveryKeyResponse,
   parseAuthTotpBeginResponse, parseChangePage, parseCommitResponse, parseDevicesResponse,
   parseErrorResponse, parseInvitationResponse, parseLimits, parseRedeemResponse, parseSnapshotPage,
-  parseVaultSummary, parseVaultsResponse, parseVersionsPage,
+  parseUserSignupResponse, parseVaultSummary, parseVaultsResponse, parseVersionsPage,
 } from "../protocol/validation.ts";
 import { IntegrityError } from "./crypto.ts";
 
@@ -83,8 +84,10 @@ export async function redeemDevice(
   invitation: string,
   transport: VaultTransport = (request) => fetch(request),
   deviceName?: string,
+  username?: string,
 ) {
-  const url = new URL(endpoints.redeem, origin);
+  const path = endpoints.forUser(username, endpoints.redeem);
+  const url = new URL(path, origin);
   if (url.protocol !== "https:" || url.username || url.password || !isSecret(invitation)) throw new Error("Enter a valid HTTPS service and invitation");
   const trimmedName = deviceName?.trim();
   const payload = trimmedName ? { invitation, deviceName: trimmedName } : { invitation };
@@ -124,36 +127,44 @@ async function sendPublicJson<T>(
   }
 }
 
-export function fetchAuthParams(origin: string, transport?: VaultTransport) {
-  return sendPublicJson(origin, endpoints.authParams, parseAuthParamsResponse, { method: "GET" }, transport);
+export function signupUser(origin: string, request: UserSignupRequest, transport?: VaultTransport) {
+  return sendPublicJson(origin, endpoints.userSignup, parseUserSignupResponse, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(request),
+  }, transport, 201);
 }
 
-export function loginWithPassword(origin: string, request: AuthLoginRequest, transport?: VaultTransport) {
-  return sendPublicJson(origin, endpoints.authLogin, parseAuthLoginResponse, {
+export function fetchAuthParams(origin: string, transport?: VaultTransport, username?: string) {
+  return sendPublicJson(origin, endpoints.forUser(username, endpoints.authParams), parseAuthParamsResponse, { method: "GET" }, transport);
+}
+
+export function loginWithPassword(origin: string, request: AuthLoginRequest, transport?: VaultTransport, username?: string) {
+  return sendPublicJson(origin, endpoints.forUser(username, endpoints.authLogin), parseAuthLoginResponse, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(request),
   }, transport);
 }
 
-export function fetchRecoveryKey(origin: string, request: AuthRecoveryKeyRequest, transport?: VaultTransport) {
-  return sendPublicJson(origin, endpoints.authRecoveryKey, parseAuthRecoveryKeyResponse, {
+export function fetchRecoveryKey(origin: string, request: AuthRecoveryKeyRequest, transport?: VaultTransport, username?: string) {
+  return sendPublicJson(origin, endpoints.forUser(username, endpoints.authRecoveryKey), parseAuthRecoveryKeyResponse, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(request),
   }, transport);
 }
 
-export function recoverAccountPassword(origin: string, request: AuthRecoverRequest, transport?: VaultTransport) {
-  return sendPublicJson(origin, endpoints.authRecover, parseRedeemResponse, {
+export function recoverAccountPassword(origin: string, request: AuthRecoverRequest, transport?: VaultTransport, username?: string) {
+  return sendPublicJson(origin, endpoints.forUser(username, endpoints.authRecover), parseRedeemResponse, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(request),
   }, transport);
 }
 
-export function listAccountDevices(origin: string, request: AuthCredentialRequest, transport?: VaultTransport) {
-  return sendPublicJson(origin, endpoints.authDevices, parseDevicesResponse, {
+export function listAccountDevices(origin: string, request: AuthCredentialRequest, transport?: VaultTransport, username?: string) {
+  return sendPublicJson(origin, endpoints.forUser(username, endpoints.authDevices), parseDevicesResponse, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(request),
@@ -165,9 +176,10 @@ export async function revokeAccountDevice(
   deviceId: string,
   request: AuthCredentialRequest,
   transport: VaultTransport = (req) => fetch(req),
+  username?: string,
 ): Promise<void> {
   if (!isId(deviceId)) throw new Error("Invalid device identity");
-  const url = new URL(endpoints.authDeviceRevoke(deviceId), origin);
+  const url = new URL(endpoints.forUser(username, endpoints.authDeviceRevoke(deviceId)), origin);
   if (url.protocol !== "https:" || url.username || url.password) {
     throw new Error("Enter a valid HTTPS CloudSync service URL");
   }
@@ -187,18 +199,25 @@ export class VaultApi {
   readonly #credential: string;
   readonly #transport: VaultTransport;
   readonly #vaultId: string | undefined;
+  readonly #username: string | undefined;
 
-  constructor(baseUrl: string, credential: string, transport: VaultTransport = (request) => fetch(request), vaultId?: string) {
+  constructor(baseUrl: string, credential: string, transport: VaultTransport = (request) => fetch(request), vaultId?: string, username?: string) {
     this.#baseUrl = new URL(baseUrl);
     if (this.#baseUrl.protocol !== "https:" || this.#baseUrl.username || this.#baseUrl.password) throw new Error("Vault transport requires an HTTPS endpoint");
     if (vaultId !== undefined && !isId(vaultId)) throw new Error("Invalid vault identity");
+    if (username !== undefined && !isUsername(normalizeUsername(username))) throw new Error("Invalid username");
     this.#credential = credential;
     this.#transport = transport;
     this.#vaultId = vaultId;
+    this.#username = username === undefined ? undefined : normalizeUsername(username);
+  }
+
+  #route(path: string): string {
+    return endpoints.forUser(this.#username, path);
   }
 
   #vaultRoute(suffix: string): string {
-    return endpoints.vaultEndpoint(this.#vaultId, suffix);
+    return this.#route(endpoints.vaultEndpoint(this.#vaultId, suffix));
   }
 
   async #send(path: string, status: number, options: RequestInit = {}): Promise<Response> {
@@ -221,12 +240,12 @@ export class VaultApi {
   }
 
   listVaults() {
-    return this.#json(endpoints.vaults, parseVaultsResponse);
+    return this.#json(this.#route(endpoints.vaults), parseVaultsResponse);
   }
 
   createVault(encryptedName: string, vaultId?: string) {
     const body = vaultId === undefined ? { encryptedName } : { vaultId, encryptedName };
-    return this.#json(endpoints.vaults, parseVaultSummary, {
+    return this.#json(this.#route(endpoints.vaults), parseVaultSummary, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -234,7 +253,7 @@ export class VaultApi {
   }
 
   updateVaultName(vaultId: string, encryptedName: string) {
-    return this.#json(endpoints.vault(vaultId), parseVaultSummary, {
+    return this.#json(this.#route(endpoints.vault(vaultId)), parseVaultSummary, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ encryptedName }),
@@ -242,19 +261,47 @@ export class VaultApi {
   }
 
   issueInvitation() {
-    return this.#json(endpoints.invitations, parseInvitationResponse, { method: "POST" }, 201);
+    return this.#json(this.#route(endpoints.invitations), parseInvitationResponse, { method: "POST" }, 201);
   }
 
   listDevices() {
-    return this.#json(endpoints.devices, parseDevicesResponse);
+    return this.#json(this.#route(endpoints.devices), parseDevicesResponse);
   }
 
   async revokeDevice(deviceId: string): Promise<void> {
-    await this.#send(endpoints.device(deviceId), 204, { method: "DELETE" });
+    await this.#send(this.#route(endpoints.device(deviceId)), 204, { method: "DELETE" });
+  }
+
+  createUserInvite(request: AdminInviteRequest = {}) {
+    return this.#json(endpoints.adminInvites, parseAdminInviteResponse, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(request),
+    }, 201);
+  }
+
+  listUsers() {
+    return this.#json(endpoints.adminUsers, parseAdminUsersResponse);
+  }
+
+  updateUser(username: string, request: AdminUpdateUserRequest) {
+    return this.#json(endpoints.adminUser(normalizeUsername(username)), parseAdminUserSummary, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(request),
+    });
+  }
+
+  claimUsername(username: string) {
+    return this.#json(endpoints.adminClaimUsername, parseAdminUserSummary, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: normalizeUsername(username) }),
+    });
   }
 
   async setupAccount(request: AuthSetupRequest): Promise<void> {
-    await this.#send(endpoints.authSetup, 204, {
+    await this.#send(this.#route(endpoints.authSetup), 204, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(request),
@@ -262,7 +309,7 @@ export class VaultApi {
   }
 
   async updateAccountPassword(request: AuthPasswordRequest): Promise<void> {
-    await this.#send(endpoints.authPassword, 204, {
+    await this.#send(this.#route(endpoints.authPassword), 204, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(request),
@@ -270,11 +317,11 @@ export class VaultApi {
   }
 
   beginTotp() {
-    return this.#json(endpoints.authTotpBegin, parseAuthTotpBeginResponse, { method: "POST" });
+    return this.#json(this.#route(endpoints.authTotpBegin), parseAuthTotpBeginResponse, { method: "POST" });
   }
 
   async confirmTotp(code: string): Promise<void> {
-    await this.#send(endpoints.authTotpConfirm, 204, {
+    await this.#send(this.#route(endpoints.authTotpConfirm), 204, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ code }),
@@ -282,7 +329,7 @@ export class VaultApi {
   }
 
   async disableTotp(request: AuthTotpDisableRequest): Promise<void> {
-    await this.#send(endpoints.authTotpDisable, 204, {
+    await this.#send(this.#route(endpoints.authTotpDisable), 204, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(request),
