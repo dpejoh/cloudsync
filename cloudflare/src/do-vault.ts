@@ -5,7 +5,7 @@ import type {
 } from "../../src/protocol/v1.ts";
 import { ProtocolError, parseCommitResponse, parseLimits, parseVersionDescriptor } from "../../src/protocol/validation.ts";
 import { newSecret } from "../../src/server/crypto.ts";
-import type { AccountRecord, Authority, BlobObject, StagedBlob, VaultIdentity, VaultStore } from "../../src/server/stores.ts";
+import type { AccountRecord, Authority, BlobObject, StagedBlob, UserRecord, VaultIdentity, VaultStore } from "../../src/server/stores.ts";
 
 interface VaultState extends VaultIdentity {
   revision: number;
@@ -32,7 +32,7 @@ type CursorState = (
 ) & { expiresAt: number };
 
 const schemaStatements = [
-  `CREATE TABLE IF NOT EXISTS meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), schema_version INTEGER NOT NULL, blob_prefix TEXT, primary_do TEXT)`,
+  `CREATE TABLE IF NOT EXISTS meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), schema_version INTEGER NOT NULL, blob_prefix TEXT, primary_do TEXT, tenant_user_id TEXT)`,
   `CREATE TABLE IF NOT EXISTS vault (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     vault_id TEXT NOT NULL,
@@ -44,8 +44,25 @@ const schemaStatements = [
     last_backup_at INTEGER,
     blob_bytes INTEGER NOT NULL DEFAULT 0 CHECK (blob_bytes >= 0),
     encrypted_name TEXT,
-    created_at INTEGER NOT NULL DEFAULT 0
+    created_at INTEGER NOT NULL DEFAULT 0,
+    quota_bytes INTEGER,
+    disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))
   )`,
+  `CREATE TABLE IF NOT EXISTS users (
+    user_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+    quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
+    created_at INTEGER NOT NULL,
+    disabled_at INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_invites (
+    verifier TEXT PRIMARY KEY,
+    quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS user_invites_expiry ON user_invites(expires_at)`,
   `CREATE TABLE IF NOT EXISTS invitations (
     verifier TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
@@ -145,7 +162,7 @@ const schemaStatements = [
 const blobColumns = "id, object_key AS objectKey, size AS ciphertextBytes, digest, state, lease_until AS leaseUntil";
 const minute = 60_000;
 const defaultQuota = 9 * 1024 ** 3;
-const schemaVersion = 5;
+const schemaVersion = 6;
 
 function fromDatabase<T>(value: string, parse: (value: unknown) => T): T {
   try {
@@ -165,16 +182,20 @@ function useLimit(query: PageQuery, fallback: number, fixed: number | null = nul
 }
 
 export class DurableObjectVaultStore implements VaultStore {
-  readonly limits: VaultLimits;
+  #limits: VaultLimits;
   readonly #storage: DurableObjectStorage;
   readonly #sql: SqlStorage;
   readonly #requests = new Map<string, { resetsAt: number; count: number }>();
   readonly #lastSeenCache = new Map<string, number>();
   #available = true;
 
+  get limits(): VaultLimits {
+    return this.#limits;
+  }
+
   constructor(storage: DurableObjectStorage, limits: Partial<VaultLimits> = {}) {
     const defaults = protocolDefaults;
-    this.limits = Object.freeze(parseLimits({
+    this.#limits = Object.freeze(parseLimits({
       maxPlaintextFileBytes: defaults.maxPlaintextFileBytes,
       maxCiphertextChunkBytes: defaults.maxCiphertextChunkBytes,
       maxPageSize: defaults.maxPageSize,
@@ -193,7 +214,7 @@ export class DurableObjectVaultStore implements VaultStore {
       const current = this.#get<{ schemaVersion: number }>("SELECT schema_version AS schemaVersion FROM meta WHERE singleton = 1");
       if (!current) {
         this.#sql.exec("INSERT INTO meta(singleton, schema_version) VALUES (1, ?)", schemaVersion);
-      } else if (current.schemaVersion === 3 || current.schemaVersion === 4) {
+      } else if (current.schemaVersion >= 3 && current.schemaVersion < schemaVersion) {
         if (current.schemaVersion === 3) {
           this.#sql.exec("ALTER TABLE meta ADD COLUMN blob_prefix TEXT");
           this.#sql.exec("ALTER TABLE meta ADD COLUMN primary_do TEXT");
@@ -202,9 +223,18 @@ export class DurableObjectVaultStore implements VaultStore {
           this.#sql.exec("ALTER TABLE devices ADD COLUMN device_name TEXT");
           this.#sql.exec("ALTER TABLE devices ADD COLUMN last_seen_at INTEGER");
         }
+        if (current.schemaVersion <= 5) {
+          this.#sql.exec("ALTER TABLE meta ADD COLUMN tenant_user_id TEXT");
+          this.#sql.exec("ALTER TABLE vault ADD COLUMN quota_bytes INTEGER");
+          this.#sql.exec("ALTER TABLE vault ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))");
+        }
         this.#sql.exec("UPDATE meta SET schema_version = ? WHERE singleton = 1", schemaVersion);
       } else if (current.schemaVersion !== schemaVersion) {
         throw new Error("Unsupported vault database schema");
+      }
+      const stored = this.#get<{ quotaBytes: number | null }>("SELECT quota_bytes AS quotaBytes FROM vault WHERE singleton = 1");
+      if (stored?.quotaBytes !== null && stored?.quotaBytes !== undefined && limits.maxVaultCiphertextBytes === undefined) {
+        this.#limits = Object.freeze({ ...this.#limits, maxVaultCiphertextBytes: stored.quotaBytes });
       }
     });
   }
@@ -243,15 +273,16 @@ export class DurableObjectVaultStore implements VaultStore {
     return state;
   }
 
-  secondaryConfig(): { blobPrefix: string | null; primaryDo: string | null } {
-    const row = this.#get<{ blobPrefix: string | null; primaryDo: string | null }>(
-      "SELECT blob_prefix AS blobPrefix, primary_do AS primaryDo FROM meta WHERE singleton = 1");
-    return row ?? { blobPrefix: null, primaryDo: null };
+  secondaryConfig(): { blobPrefix: string | null; primaryDo: string | null; tenantUserId: string | null } {
+    const row = this.#get<{ blobPrefix: string | null; primaryDo: string | null; tenantUserId: string | null }>(
+      "SELECT blob_prefix AS blobPrefix, primary_do AS primaryDo, tenant_user_id AS tenantUserId FROM meta WHERE singleton = 1");
+    return row ?? { blobPrefix: null, primaryDo: null, tenantUserId: null };
   }
 
-  setSecondaryConfig(blobPrefix: string, primaryDo: string): void {
+  setSecondaryConfig(blobPrefix: string, primaryDo: string | null, tenantUserId: string | null = null): void {
     this.#transaction(() => {
-      this.#run("UPDATE meta SET blob_prefix = ?, primary_do = ? WHERE singleton = 1", blobPrefix, primaryDo);
+      this.#run("UPDATE meta SET blob_prefix = ?, primary_do = ?, tenant_user_id = ? WHERE singleton = 1",
+        blobPrefix, primaryDo, tenantUserId);
     });
   }
 
@@ -314,6 +345,120 @@ export class DurableObjectVaultStore implements VaultStore {
     });
   }
 
+  ownerVerifier(): string {
+    const row = this.#get<{ verifier: string }>("SELECT owner_verifier AS verifier FROM vault WHERE singleton = 1");
+    if (!row) throw new Error("Vault owner has not been provisioned");
+    return row.verifier;
+  }
+
+  setQuotaBytes(quotaBytes: number): void {
+    this.#transaction(() => {
+      this.#run("UPDATE vault SET quota_bytes = ? WHERE singleton = 1", quotaBytes);
+      this.#limits = Object.freeze({ ...this.#limits, maxVaultCiphertextBytes: quotaBytes });
+    });
+  }
+
+  setTenantDisabled(disabled: boolean): void {
+    this.#transaction(() => {
+      this.#run("UPDATE vault SET disabled = ? WHERE singleton = 1", disabled ? 1 : 0);
+    });
+  }
+
+  isTenantDisabled(): boolean {
+    this.#assertAvailable();
+    const row = this.#get<{ disabled: number }>("SELECT disabled FROM vault WHERE singleton = 1");
+    return row?.disabled === 1;
+  }
+
+  issueUserInvite(verifier: string, quotaBytes: number, expiresAtMs: number, now: number): void {
+    this.#transaction(() => {
+      this.#run("DELETE FROM user_invites WHERE expires_at <= ?", now);
+      this.#run("INSERT INTO user_invites(verifier, quota_bytes, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        verifier, quotaBytes, expiresAtMs, now);
+    });
+  }
+
+  consumeUserInvite(verifier: string, now: number): { quotaBytes: number } {
+    return this.#transaction(() => {
+      this.#run("DELETE FROM user_invites WHERE expires_at <= ?", now);
+      const row = this.#get<{ quotaBytes: number }>(
+        "SELECT quota_bytes AS quotaBytes FROM user_invites WHERE verifier = ? AND expires_at > ?", verifier, now);
+      if (!row) throw new ProtocolError("invitation_invalid");
+      this.#run("DELETE FROM user_invites WHERE verifier = ?", verifier);
+      return { quotaBytes: row.quotaBytes };
+    });
+  }
+
+  createUser(record: UserRecord): void {
+    this.#transaction(() => {
+      if (this.#get("SELECT 1 AS ok FROM users WHERE username = ?", record.username)) {
+        throw new ProtocolError("name_conflict");
+      }
+      this.#run(
+        "INSERT INTO users(user_id, username, is_primary, quota_bytes, created_at, disabled_at) VALUES (?, ?, ?, ?, ?, ?)",
+        record.userId, record.username, record.isPrimary ? 1 : 0, record.quotaBytes, record.createdAtMs, record.disabledAtMs);
+    });
+  }
+
+  getUserByUsername(username: string): UserRecord | null {
+    this.#assertAvailable();
+    const row = this.#get<{
+      userId: string; username: string; isPrimary: number; quotaBytes: number; createdAtMs: number; disabledAtMs: number | null;
+    } & Record<string, SqlStorageValue>>(
+      "SELECT user_id AS userId, username, is_primary AS isPrimary, quota_bytes AS quotaBytes, created_at AS createdAtMs, disabled_at AS disabledAtMs FROM users WHERE username = ?",
+      username,
+    );
+    if (!row) return null;
+    return {
+      userId: row.userId,
+      username: row.username,
+      isPrimary: row.isPrimary === 1,
+      quotaBytes: row.quotaBytes,
+      createdAtMs: row.createdAtMs,
+      disabledAtMs: row.disabledAtMs,
+    };
+  }
+
+  listUsers(): UserRecord[] {
+    this.#assertAvailable();
+    return this.#all<{
+      userId: string; username: string; isPrimary: number; quotaBytes: number; createdAtMs: number; disabledAtMs: number | null;
+    } & Record<string, SqlStorageValue>>(
+      "SELECT user_id AS userId, username, is_primary AS isPrimary, quota_bytes AS quotaBytes, created_at AS createdAtMs, disabled_at AS disabledAtMs FROM users ORDER BY created_at, username",
+    ).map((row) => ({
+      userId: row.userId,
+      username: row.username,
+      isPrimary: row.isPrimary === 1,
+      quotaBytes: row.quotaBytes,
+      createdAtMs: row.createdAtMs,
+      disabledAtMs: row.disabledAtMs,
+    }));
+  }
+
+  updateUser(username: string, patch: { quotaBytes?: number; disabledAtMs?: number | null }): UserRecord {
+    return this.#transaction(() => {
+      const existing = this.getUserByUsername(username);
+      if (!existing) throw new ProtocolError("not_found");
+      const nextQuota = patch.quotaBytes ?? existing.quotaBytes;
+      const nextDisabled = patch.disabledAtMs !== undefined ? patch.disabledAtMs : existing.disabledAtMs;
+      this.#run("UPDATE users SET quota_bytes = ?, disabled_at = ? WHERE username = ?", nextQuota, nextDisabled, username);
+      return { ...existing, quotaBytes: nextQuota, disabledAtMs: nextDisabled };
+    });
+  }
+
+  claimPrimaryUsername(username: string, quotaBytes: number, now: number): UserRecord {
+    return this.#transaction(() => {
+      if (this.#get("SELECT 1 AS ok FROM users WHERE is_primary = 1")) throw new ProtocolError("name_conflict");
+      if (this.#get("SELECT 1 AS ok FROM users WHERE username = ?", username)) throw new ProtocolError("name_conflict");
+      const userId = this.#state().vaultId;
+      const record: UserRecord = { userId, username, isPrimary: true, quotaBytes, createdAtMs: now, disabledAtMs: null };
+      this.#run(
+        "INSERT INTO users(user_id, username, is_primary, quota_bytes, created_at, disabled_at) VALUES (?, ?, ?, ?, ?, ?)",
+        record.userId, record.username, 1, record.quotaBytes, record.createdAtMs, null);
+      return record;
+    });
+  }
+
   isDeviceKeyConfirmed(deviceId: string): boolean {
     this.#assertAvailable();
     return Boolean(this.#get("SELECT 1 AS ok FROM confirmed_devices WHERE device_id = ?", deviceId) ||
@@ -322,8 +467,10 @@ export class DurableObjectVaultStore implements VaultStore {
 
   recordCheckpointHint(deviceId: string, revision: number): void {
     this.#assertAvailable();
-    this.#run(`UPDATE devices SET observed_revision = MAX(COALESCE(observed_revision, 0), ?)
-      WHERE id = ? AND revoked_at IS NULL AND ? <= (SELECT revision FROM vault WHERE singleton = 1)`, revision, deviceId, revision);
+    this.#run(`UPDATE devices SET observed_revision = ?
+      WHERE id = ? AND revoked_at IS NULL
+        AND COALESCE(observed_revision, -1) < ?
+        AND ? <= (SELECT revision FROM vault WHERE singleton = 1)`, revision, deviceId, revision, revision);
   }
 
   authenticate(verifier: string): Authority | null {
@@ -334,7 +481,7 @@ export class DurableObjectVaultStore implements VaultStore {
     if (!device) return null;
     const now = Date.now();
     const last = this.#lastSeenCache.get(device.id) ?? 0;
-    if (now - last >= minute) {
+    if (now - last >= 15 * minute) {
       this.#lastSeenCache.set(device.id, now);
       this.#run("UPDATE devices SET last_seen_at = ? WHERE id = ?", now, device.id);
     }
@@ -715,6 +862,7 @@ export class DurableObjectVaultStore implements VaultStore {
   claimReclamation(now: number, protectedObjects: readonly string[]): BlobObject[] {
     return this.#transaction(() => {
       this.#run("DELETE FROM invitations WHERE expires_at <= ?", now);
+      this.#run("DELETE FROM user_invites WHERE expires_at <= ?", now);
       this.#run("DELETE FROM cursors WHERE expires_at <= ?", now);
       this.#run("DELETE FROM snapshot_versions WHERE snapshot_id IN (SELECT id FROM snapshots WHERE expires_at <= ?)", now);
       this.#run("DELETE FROM snapshots WHERE expires_at <= ?", now);
@@ -742,9 +890,8 @@ export class DurableObjectVaultStore implements VaultStore {
 
   finishReclamation(blob: BlobObject): void {
     this.#transaction(() => {
-      const exists = this.#get("SELECT 1 AS ok FROM blobs WHERE id = ? AND object_key = ? AND state = 'reclaiming'", blob.id, blob.objectKey);
-      if (!exists) return;
-      this.#run("UPDATE blobs SET state = 'released' WHERE id = ? AND object_key = ? AND state = 'reclaiming'", blob.id, blob.objectKey);
+      const updated = this.#run("UPDATE blobs SET state = 'released' WHERE id = ? AND object_key = ? AND state = 'reclaiming'", blob.id, blob.objectKey);
+      if (updated === 0) return;
       this.#run("UPDATE vault SET blob_bytes = blob_bytes - ? WHERE singleton = 1", blob.ciphertextBytes);
     });
   }

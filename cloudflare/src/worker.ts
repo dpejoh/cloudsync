@@ -1,10 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { endpoints } from "../../src/protocol/v1.ts";
-import type { VaultSummary } from "../../src/protocol/v1.ts";
-import { ProtocolError, isId } from "../../src/protocol/validation.ts";
-import { newSecret } from "../../src/server/crypto.ts";
-import { ProtocolService } from "../../src/server/service.ts";
-import type { CommitNotification, VaultRegistryHooks } from "../../src/server/service.ts";
+import type {
+  AdminInviteResponse, AdminUpdateUserRequest, AdminUserSummary,
+  UserSignupRequest, UserSignupResponse, VaultSummary,
+} from "../../src/protocol/v1.ts";
+import { ProtocolError, isId, isUsername, normalizeUsername } from "../../src/protocol/validation.ts";
+import { digest, newSecret } from "../../src/server/crypto.ts";
+import { ProtocolService, fakeAuthParams } from "../../src/server/service.ts";
+import type { AdminUserHooks, CommitNotification, VaultRegistryHooks } from "../../src/server/service.ts";
 import type { Authority } from "../../src/server/stores.ts";
 import { DurableObjectVaultStore } from "./do-vault.ts";
 import { R2BlobStore } from "./r2-blobs.ts";
@@ -16,8 +19,10 @@ const gcIntervalMs = 6 * 60 * 60 * 1000;
 const maxWakeFrameChars = 4096;
 const internalDoHeader = "x-cs-internal-do-name";
 const resolvedVaultCacheTtlMs = 5 * 60 * 1000;
+const resolvedUserCacheTtlMs = 60 * 1000;
 const externalAuthCacheTtlMs = 60 * 1000;
 const resolvedVaultCache = new Map<string, { targetDoName: string; expiresAt: number }>();
+const resolvedUserCache = new Map<string, { targetDoName: string; expiresAt: number }>();
 
 interface WakeAttachment {
   deviceId: string | null;
@@ -76,11 +81,16 @@ function secondaryDoName(primaryDo: string, vaultId: string): string {
   return `${primaryDo}:vault:${vaultId}`;
 }
 
+function tenantDoName(primaryDo: string, userId: string): string {
+  return `${primaryDo}:user:${userId}`;
+}
+
 export class CloudSyncVault extends DurableObject<Env> {
   readonly #vault: DurableObjectVaultStore;
   #blobs!: R2BlobStore;
   #service!: ProtocolService;
   #primaryDoName: string | null = null;
+  #tenantUserId: string | null = null;
   #doName = "primary";
   #provisioned = false;
   #clockOverride: number | null = null;
@@ -100,10 +110,11 @@ export class CloudSyncVault extends DurableObject<Env> {
       quota !== undefined && Number.isSafeInteger(quota) && quota > 0 ? { maxVaultCiphertextBytes: quota } : {});
     const config = this.#vault.secondaryConfig();
     this.#primaryDoName = config.primaryDo;
-    this.#initService(config.blobPrefix ?? "blobs/", config.primaryDo);
+    this.#tenantUserId = config.tenantUserId;
+    this.#initService(config.blobPrefix ?? "blobs/", config.primaryDo, config.tenantUserId);
   }
 
-  #initService(blobPrefix: string, primaryDo: string | null): void {
+  #initService(blobPrefix: string, primaryDo: string | null, tenantUserId: string | null = null): void {
     const requestsPerMinute = this.env.CLOUDSYNC_REQUESTS_PER_MINUTE ? Number(this.env.CLOUDSYNC_REQUESTS_PER_MINUTE) : undefined;
     const isTestMode = this.env.CLOUDSYNC_TEST_MODE === "1";
     this.#blobs = new R2BlobStore(this.env.BLOBS, blobPrefix, isTestMode);
@@ -127,6 +138,15 @@ export class CloudSyncVault extends DurableObject<Env> {
           listVaults: () => this.#listVaults(),
           createVault: (encryptedName, vaultId) => this.#createVault(encryptedName, vaultId),
           updateVaultName: (vaultId, encryptedName) => this.#updateVaultName(vaultId, encryptedName),
+        }
+      : undefined;
+    const users: AdminUserHooks | undefined = primaryDo === null && tenantUserId === null
+      ? {
+          listUsers: () => this.#listUsers(),
+          issueUserInvite: (quotaBytes, expiresAtMs, now) => this.#issueUserInvite(quotaBytes, expiresAtMs, now),
+          updateUser: (username, patch, now) => this.#updateUser(username, patch, now),
+          claimPrimaryUsername: (username, now) => this.#claimPrimaryUsername(username, now),
+          signupUser: (request, now) => this.#signupUser(request, now),
         }
       : undefined;
     const authenticateExternal = primaryDo !== null
@@ -171,17 +191,174 @@ export class CloudSyncVault extends DurableObject<Env> {
         }
       },
       ...(registry ? { registry } : {}),
+      ...(users ? { users } : {}),
       ...(authenticateExternal ? { authenticateExternal } : {}),
       ...(requestsPerMinute !== undefined && Number.isSafeInteger(requestsPerMinute) && requestsPerMinute > 0 ? { requestsPerMinute } : {}),
     });
   }
 
   #ensurePrimaryProvisioned(): void {
-    if (this.#provisioned || this.#primaryDoName !== null) return;
+    if (this.#provisioned || this.#primaryDoName !== null || this.#tenantUserId !== null) return;
     if (this.env.OWNER_CREDENTIAL_VERIFIER) {
       this.#vault.ensureProvisioned(this.env.OWNER_CREDENTIAL_VERIFIER);
     }
     this.#provisioned = true;
+  }
+
+  async #tenantUsage(): Promise<{ usedBytes: number; vaultCount: number }> {
+    const vaults = await this.#listVaults();
+    return {
+      usedBytes: vaults.reduce((sum, v) => sum + v.blobBytes, 0),
+      vaultCount: vaults.length,
+    };
+  }
+
+  async #issueUserInvite(quotaBytes: number, expiresAtMs: number, now: number): Promise<AdminInviteResponse> {
+    const inviteCode = newSecret();
+    this.#vault.issueUserInvite(await digest(inviteCode), quotaBytes, expiresAtMs, now);
+    return { inviteCode, quotaBytes, expiresAtMs };
+  }
+
+  async #listUsers(): Promise<AdminUserSummary[]> {
+    const records = this.#vault.listUsers();
+    const summaries: AdminUserSummary[] = [];
+    for (const user of records) {
+      let usage = { usedBytes: 0, vaultCount: 1 };
+      if (user.isPrimary) {
+        usage = await this.#tenantUsage();
+      } else {
+        const targetDo = tenantDoName(this.#doName, user.userId);
+        const stub = this.env.VAULT.get(this.env.VAULT.idFromName(targetDo));
+        const res = await stub.fetch("https://internal/__internal/tenant-usage", {
+          headers: { [internalDoHeader]: targetDo },
+        });
+        if (res.ok) usage = await res.json() as { usedBytes: number; vaultCount: number };
+      }
+      summaries.push({
+        userId: user.userId,
+        username: user.username,
+        isPrimary: user.isPrimary,
+        quotaBytes: user.quotaBytes,
+        usedBytes: usage.usedBytes,
+        vaultCount: usage.vaultCount,
+        createdAtMs: user.createdAtMs,
+        disabledAtMs: user.disabledAtMs,
+      });
+    }
+    return summaries;
+  }
+
+  async #updateUser(username: string, patch: AdminUpdateUserRequest, now: number): Promise<AdminUserSummary> {
+    const updated = this.#vault.updateUser(username, {
+      ...(patch.quotaBytes !== undefined ? { quotaBytes: patch.quotaBytes } : {}),
+      ...(patch.disabled !== undefined ? { disabledAtMs: patch.disabled ? now : null } : {}),
+    });
+    resolvedUserCache.delete(`${this.#doName}:${username}`);
+    let usage = { usedBytes: 0, vaultCount: 1 };
+    if (updated.isPrimary) {
+      if (patch.quotaBytes !== undefined) {
+        await this.#applyTenantConfig(patch.quotaBytes, false);
+      }
+      usage = await this.#tenantUsage();
+    } else {
+      const targetDo = tenantDoName(this.#doName, updated.userId);
+      const stub = this.env.VAULT.get(this.env.VAULT.idFromName(targetDo));
+      if (patch.quotaBytes !== undefined || patch.disabled !== undefined) {
+        await stub.fetch("https://internal/__internal/tenant-config", {
+          method: "POST",
+          headers: { "content-type": "application/json", [internalDoHeader]: targetDo },
+          body: JSON.stringify({
+            ...(patch.quotaBytes !== undefined ? { quotaBytes: patch.quotaBytes } : {}),
+            ...(patch.disabled !== undefined ? { disabled: patch.disabled } : {}),
+          }),
+        });
+      }
+      const res = await stub.fetch("https://internal/__internal/tenant-usage", {
+        headers: { [internalDoHeader]: targetDo },
+      });
+      if (res.ok) usage = await res.json() as { usedBytes: number; vaultCount: number };
+    }
+    return {
+      userId: updated.userId,
+      username: updated.username,
+      isPrimary: updated.isPrimary,
+      quotaBytes: updated.quotaBytes,
+      usedBytes: usage.usedBytes,
+      vaultCount: usage.vaultCount,
+      createdAtMs: updated.createdAtMs,
+      disabledAtMs: updated.disabledAtMs,
+    };
+  }
+
+  async #claimPrimaryUsername(username: string, now: number): Promise<AdminUserSummary> {
+    const quotaBytes = this.#vault.limits.maxVaultCiphertextBytes;
+    const record = this.#vault.claimPrimaryUsername(username, quotaBytes, now);
+    const usage = await this.#tenantUsage();
+    return {
+      userId: record.userId,
+      username: record.username,
+      isPrimary: true,
+      quotaBytes: record.quotaBytes,
+      usedBytes: usage.usedBytes,
+      vaultCount: usage.vaultCount,
+      createdAtMs: record.createdAtMs,
+      disabledAtMs: null,
+    };
+  }
+
+  async #signupUser(request: UserSignupRequest, now: number): Promise<UserSignupResponse> {
+    if (this.#vault.getUserByUsername(request.username) !== null) {
+      throw new ProtocolError("name_conflict");
+    }
+    const { quotaBytes } = this.#vault.consumeUserInvite(await digest(request.inviteCode), now);
+    const userId = crypto.randomUUID();
+    const targetDo = tenantDoName(this.#doName, userId);
+    const stub = this.env.VAULT.get(this.env.VAULT.idFromName(targetDo));
+    const res = await stub.fetch("https://internal/__internal/init-tenant", {
+      method: "POST",
+      headers: { "content-type": "application/json", [internalDoHeader]: targetDo },
+      body: JSON.stringify({
+        userId,
+        quotaBytes,
+        now,
+        request,
+      }),
+    });
+    if (!res.ok) throw new ProtocolError("unavailable");
+    const response = await res.json() as UserSignupResponse;
+    this.#vault.createUser({
+      userId,
+      username: request.username,
+      isPrimary: false,
+      quotaBytes,
+      createdAtMs: now,
+      disabledAtMs: null,
+    });
+    return response;
+  }
+
+  async #applyTenantConfig(quotaBytes?: number, disabled?: boolean): Promise<void> {
+    if (quotaBytes !== undefined) this.#vault.setQuotaBytes(quotaBytes);
+    if (disabled !== undefined) {
+      this.#vault.setTenantDisabled(disabled);
+      if (disabled) {
+        for (const ws of this.ctx.getWebSockets()) {
+          try { ws.close(1008, "Account disabled"); } catch { /* closing */ }
+        }
+      }
+    }
+    const registered = this.#vault.listRegisteredVaultIds();
+    await Promise.allSettled(registered.map(async (entry) => {
+      const stub = this.env.VAULT.get(this.env.VAULT.idFromName(secondaryDoName(this.#doName, entry.vaultId)));
+      await stub.fetch("https://internal/__internal/tenant-config", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...(quotaBytes !== undefined ? { quotaBytes } : {}),
+          ...(disabled !== undefined ? { disabled } : {}),
+        }),
+      });
+    }));
   }
 
   async #listVaults(): Promise<VaultSummary[]> {
@@ -205,6 +382,9 @@ export class CloudSyncVault extends DurableObject<Env> {
     if (vaultId === primarySummary.vaultId || registered.some((entry) => entry.vaultId === vaultId)) {
       throw new ProtocolError("name_conflict");
     }
+    const blobPrefix = this.#tenantUserId !== null
+      ? `blobs/u/${this.#tenantUserId}/${vaultId}/`
+      : `blobs/${vaultId}/`;
     const stub = this.env.VAULT.get(this.env.VAULT.idFromName(secondaryDoName(this.#doName, vaultId)));
     const res = await stub.fetch("https://internal/__internal/init", {
       method: "POST",
@@ -213,7 +393,8 @@ export class CloudSyncVault extends DurableObject<Env> {
         vaultId,
         encryptedName,
         primaryDo: this.#doName,
-        blobPrefix: `blobs/${vaultId}/`,
+        blobPrefix,
+        quotaBytes: this.#vault.limits.maxVaultCiphertextBytes,
       }),
     });
     if (!res.ok) throw new ProtocolError("unavailable");
@@ -263,15 +444,95 @@ export class CloudSyncVault extends DurableObject<Env> {
         encryptedName: string;
         primaryDo: string;
         blobPrefix: string;
+        quotaBytes?: number;
       };
-      this.#vault.setSecondaryConfig(body.blobPrefix, body.primaryDo);
+      this.#vault.setSecondaryConfig(body.blobPrefix, body.primaryDo, null);
       this.#vault.ensureProvisioned(newSecret(), body.vaultId, body.encryptedName);
+      if (body.quotaBytes !== undefined) this.#vault.setQuotaBytes(body.quotaBytes);
       this.#primaryDoName = body.primaryDo;
+      this.#tenantUserId = null;
       this.#provisioned = true;
-      this.#initService(body.blobPrefix, body.primaryDo);
+      this.#initService(body.blobPrefix, body.primaryDo, null);
       return Response.json(this.#vault.vaultSummary());
     }
+    if (pathname === "/__internal/init-tenant" && request.method === "POST") {
+      const body = await request.json() as {
+        userId: string;
+        quotaBytes: number;
+        now: number;
+        request: UserSignupRequest;
+      };
+      const blobPrefix = `blobs/u/${body.userId}/`;
+      this.#vault.setSecondaryConfig(blobPrefix, null, body.userId);
+      const identity = this.#vault.ensureProvisioned(newSecret(), body.request.vaultId, null);
+      this.#vault.setQuotaBytes(body.quotaBytes);
+      this.#vault.saveAccount({
+        authSalt: body.request.authSalt,
+        authVerifier: await digest(body.request.authSecret),
+        wrappedMasterKey: body.request.wrappedMasterKey,
+        recoverySalt: body.request.recoverySalt,
+        recoveryVerifier: await digest(body.request.recoveryAuthSecret),
+        recoveryWrappedKey: body.request.recoveryWrappedKey,
+        totpSecret: null,
+        totpPendingSecret: null,
+        totpEnabled: false,
+        totpLastStep: 0,
+        updatedAtMs: body.now,
+      });
+      const deviceId = crypto.randomUUID();
+      const deviceCredential = newSecret();
+      this.#vault.enrollDirectDevice(deviceId, await digest(deviceCredential), body.now, body.request.deviceName);
+      this.#vault.confirmDeviceKey(deviceId, await digest(body.request.keyProof), true, false);
+      this.#primaryDoName = null;
+      this.#tenantUserId = body.userId;
+      this.#provisioned = true;
+      this.#initService(blobPrefix, null, body.userId);
+      return Response.json({
+        userId: body.userId,
+        username: body.request.username,
+        quotaBytes: body.quotaBytes,
+        vaultId: identity.vaultId,
+        generation: identity.generation,
+        deviceId,
+        deviceCredential,
+      } satisfies UserSignupResponse);
+    }
     this.#ensurePrimaryProvisioned();
+    if (pathname === "/__internal/tenant-config" && request.method === "POST") {
+      const body = await request.json() as { quotaBytes?: number; disabled?: boolean };
+      await this.#applyTenantConfig(body.quotaBytes, body.disabled);
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === "/__internal/tenant-usage" && request.method === "GET") {
+      return Response.json(await this.#tenantUsage());
+    }
+    if (pathname === "/__internal/resolve-user" && request.method === "GET") {
+      const url = new URL(request.url);
+      const rawUser = url.searchParams.get("username") ?? "";
+      const primaryDo = url.searchParams.get("primaryDo") ?? this.#doName;
+      this.#doName = primaryDo;
+      const username = normalizeUsername(rawUser);
+      if (!isUsername(username)) return Response.json({ error: "invalid_input" }, { status: 400 });
+      const user = this.#vault.getUserByUsername(username);
+      if (!user) return Response.json({ error: "not_found" }, { status: 404 });
+      if (user.disabledAtMs !== null) return Response.json({ error: "forbidden" }, { status: 403 });
+      return Response.json({
+        targetDoName: user.isPrimary ? primaryDo : tenantDoName(primaryDo, user.userId),
+      });
+    }
+    if (pathname === "/__internal/fake-auth-params" && request.method === "GET") {
+      const url = new URL(request.url);
+      const username = normalizeUsername(url.searchParams.get("username") ?? "user");
+      const clientIp = url.searchParams.get("ip") ?? "cloudflare";
+      const rateLimit = this.#vault.recordRequest(`enrollment:${clientIp}`, Date.now(), 30);
+      if (rateLimit !== null) {
+        return Response.json({ error: "throttled", retryAfterSeconds: rateLimit }, {
+          status: 429,
+          headers: { "retry-after": String(rateLimit) },
+        });
+      }
+      return Response.json(await fakeAuthParams(this.#vault.ownerVerifier(), username));
+    }
     if (pathname === "/__internal/summary" && request.method === "GET") {
       return Response.json(this.#vault.vaultSummary());
     }
@@ -317,6 +578,9 @@ export class CloudSyncVault extends DurableObject<Env> {
     }
     this.#ensurePrimaryProvisioned();
     if (url.pathname === endpoints.wake) {
+      if (this.#vault.isTenantDisabled()) {
+        return Response.json({ error: "forbidden" }, { status: 403 });
+      }
       if (request.method !== "GET" || request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
         return new Response(null, { status: 426, headers: { upgrade: "websocket" } });
       }
@@ -566,13 +830,73 @@ export default {
     const primaryDo = env.CLOUDSYNC_TEST_MODE === "1" ? (request.headers.get("x-cloudsync-vault") ?? "default") : "primary";
     const primaryStub = env.VAULT.get(env.VAULT.idFromName(primaryDo));
 
-    const multiMatch = url.pathname.match(/^\/v1\/vaults\/([^/]+)\/(.+)$/);
+    let effectivePathname = url.pathname;
+    let baseDoName = primaryDo;
+    let baseStub = primaryStub;
+    let baseUrl = request.url;
+
+    const userMatch = url.pathname.match(/^\/v1\/u\/([^/]+)(\/.*)$/);
+    if (userMatch) {
+      const [, rawUser, rest] = userMatch;
+      if (!rawUser || !rest) {
+        return withCors(Response.json({ error: "invalid_input" }, { status: 400 }), origin);
+      }
+      const username = normalizeUsername(decodeURIComponent(rawUser));
+      if (!isUsername(username) || rest.startsWith("/admin/")) {
+        return withCors(Response.json({ error: isUsername(username) ? "not_found" : "invalid_input" }, {
+          status: isUsername(username) ? 404 : 400,
+        }), origin);
+      }
+      const cacheKey = `${primaryDo}:${username}`;
+      const useCache = env.CLOUDSYNC_TEST_MODE !== "1";
+      const now = Date.now();
+      let resolvedBaseDo: string | undefined;
+      if (useCache) {
+        const cached = resolvedUserCache.get(cacheKey);
+        if (cached && cached.expiresAt > now) resolvedBaseDo = cached.targetDoName;
+        else if (cached) resolvedUserCache.delete(cacheKey);
+      }
+      if (!resolvedBaseDo) {
+        const resolveRes = await primaryStub.fetch(
+          `https://internal/__internal/resolve-user?username=${encodeURIComponent(username)}&primaryDo=${encodeURIComponent(primaryDo)}`,
+        );
+        if (!resolveRes.ok) {
+          if (rest === "/auth/params" && request.method === "GET") {
+            const clientIp = request.headers.get("cf-connecting-ip") ?? "cloudflare";
+            const fakeRes = await primaryStub.fetch(
+              `https://internal/__internal/fake-auth-params?username=${encodeURIComponent(username)}&ip=${encodeURIComponent(clientIp)}`,
+            );
+            return withCors(fakeRes, origin);
+          }
+          if (rest === "/auth/login" || rest === "/auth/recover" || rest === "/auth/recovery-key") {
+            return withCors(Response.json({ error: "unauthenticated" }, { status: 401 }), origin);
+          }
+          return withCors(resolveRes, origin);
+        }
+        ({ targetDoName: resolvedBaseDo } = await resolveRes.json() as { targetDoName: string });
+        if (useCache) {
+          if (resolvedUserCache.size >= 512) {
+            const oldest = resolvedUserCache.keys().next().value;
+            if (oldest !== undefined) resolvedUserCache.delete(oldest);
+          }
+          resolvedUserCache.set(cacheKey, { targetDoName: resolvedBaseDo, expiresAt: now + resolvedUserCacheTtlMs });
+        }
+      }
+      baseDoName = resolvedBaseDo;
+      baseStub = env.VAULT.get(env.VAULT.idFromName(baseDoName));
+      effectivePathname = `/v1${rest}`;
+      const rewritten = new URL(request.url);
+      rewritten.pathname = effectivePathname;
+      baseUrl = rewritten.toString();
+    }
+
+    const multiMatch = effectivePathname.match(/^\/v1\/vaults\/([^/]+)\/(.+)$/);
     if (multiMatch) {
       const [, vaultId, rest] = multiMatch;
       if (!vaultId || !rest || !isId(vaultId)) {
         return withCors(Response.json({ error: "invalid_input" }, { status: 400 }), origin);
       }
-      const cacheKey = `${primaryDo}:${vaultId}`;
+      const cacheKey = `${baseDoName}:${vaultId}`;
       const useCache = env.CLOUDSYNC_TEST_MODE !== "1";
       const now = Date.now();
       let targetDoName: string | undefined;
@@ -585,8 +909,8 @@ export default {
         }
       }
       if (!targetDoName) {
-        const resolveUrl = `https://internal/__internal/resolve-vault?vaultId=${encodeURIComponent(vaultId)}&primaryDo=${encodeURIComponent(primaryDo)}`;
-        const resolved = await primaryStub.fetch(resolveUrl);
+        const resolveUrl = `https://internal/__internal/resolve-vault?vaultId=${encodeURIComponent(vaultId)}&primaryDo=${encodeURIComponent(baseDoName)}`;
+        const resolved = await baseStub.fetch(resolveUrl);
         if (!resolved.ok) {
           return withCors(resolved, origin);
         }
@@ -599,7 +923,7 @@ export default {
           resolvedVaultCache.set(cacheKey, { targetDoName, expiresAt: now + resolvedVaultCacheTtlMs });
         }
       }
-      const rewrittenUrl = new URL(request.url);
+      const rewrittenUrl = new URL(baseUrl);
       rewrittenUrl.pathname = `/v1/vault/${rest}`;
       const targetStub = env.VAULT.get(env.VAULT.idFromName(targetDoName));
       const isUpgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
@@ -612,9 +936,9 @@ export default {
 
     const isUpgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
     const forwarded = isUpgrade
-      ? request
-      : stripInternalHeaders(request, undefined, { [internalDoHeader]: primaryDo });
-    const response = await primaryStub.fetch(forwarded);
+      ? new Request(baseUrl, request)
+      : stripInternalHeaders(request, new URL(baseUrl), { [internalDoHeader]: baseDoName });
+    const response = await baseStub.fetch(forwarded);
     return url.pathname.startsWith("/v1/") ? withCors(response, origin) : response;
   },
 };
