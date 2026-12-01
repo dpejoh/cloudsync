@@ -3,11 +3,12 @@ import type { ChangePage, VaultLimits, VersionDescriptor } from "../protocol/v1.
 import { ApiError, VaultApi } from "./api.ts";
 import { IncomingApply } from "./apply.ts";
 import type { ApplyPoint } from "./apply.ts";
-import { IntegrityError, VaultCrypto, contentDigest } from "./crypto.ts";
-import type { OperationInput } from "./crypto.ts";
+import { IntegrityError, VaultCrypto, contentDigest, mapConcurrent } from "./crypto.ts";
+import type { AuthenticatedVersion, OperationInput } from "./crypto.ts";
 import { DurableJournal, report } from "./journal.ts";
 import type { Bytes, FileIntent, Head, JournalState, PendingIncoming, PendingSnapshot } from "./journal.ts";
 import type { SyncFilter } from "./filter.ts";
+import { isAutoMergeablePath, merge3 } from "./merge.ts";
 import { PortablePaths, foldPath, pathsOverlap } from "./paths.ts";
 import { observeFile } from "./vault.ts";
 import type { LocalVault } from "./vault.ts";
@@ -38,8 +39,19 @@ interface HeadIndex {
   ancestors: Set<string>;
 }
 
+interface UploadScanCache {
+  names: Map<string, LocalName>;
+  index: HeadIndex;
+}
+
+type PrefetchedVersion = Promise<
+  | { ok: true; authenticated: AuthenticatedVersion; bytes: Bytes | null; filtered: boolean }
+  | { ok: false; error: unknown }
+>;
+
 export interface SyncOptions {
   fullScan?: boolean;
+  skipCatchUp?: boolean;
 }
 
 export interface MissingLocalFile {
@@ -62,7 +74,7 @@ export interface SyncProgress {
 }
 
 export interface ReconcilerEvent {
-  kind: "upload" | "download" | "rename" | "delete" | "restore" | "conflict" | "skip" | "error";
+  kind: "upload" | "download" | "rename" | "delete" | "restore" | "conflict" | "skip" | "error" | "info";
   path?: string;
   detail?: string;
   bytes?: number;
@@ -75,6 +87,8 @@ export interface ReconcilerOptions {
   vault: LocalVault;
   paths: PortablePaths;
   filter?: SyncFilter;
+  autoMergeText?: () => boolean;
+  cacheLimitsMs?: number;
   now?: () => number;
   pageSize?: number;
   interrupt?: (point: ApplyPoint) => void;
@@ -98,6 +112,7 @@ export class Reconciler {
   readonly #statCache = new Map<string, CachedStat>();
   readonly #dirty = new Set<string>();
   readonly #loggedSkips = new Set<string>();
+  #cachedLimits: { value: VaultLimits; fetchedAt: number } | null = null;
   #tail: Promise<void> = Promise.resolve();
 
   constructor(options: ReconcilerOptions) {
@@ -118,6 +133,11 @@ export class Reconciler {
   markDirty(path: string): void {
     this.#statCache.delete(path);
     this.#dirty.add(path);
+  }
+
+  clearStatCache(): void {
+    this.#statCache.clear();
+    this.#loggedSkips.clear();
   }
 
   #queue<T>(operation: () => Promise<T>): Promise<T> {
@@ -218,26 +238,30 @@ export class Reconciler {
     });
   }
 
+  async #fetchVersionBytes(state: JournalState, fileId: string, revision: number): Promise<{ path: string; bytes: Bytes } | null> {
+    if (!isId(fileId)) throw new Error("Invalid file identity");
+    let cursor: string | null = null;
+    do {
+      const page = await this.#options.api.versions(fileId, cursor);
+      if (page.generation !== state.checkpoint?.generation) throw new IntegrityError("Version history has a different generation");
+      const target = page.versions.find((entry) => entry.revision === revision);
+      if (target) {
+        if (target.fileId !== fileId) throw new IntegrityError("Version history contains an unrelated file");
+        if (target.kind === "delete") return null;
+        const authenticated = await this.#options.crypto.authenticate(target);
+        const bytes = await this.#download(target, authenticated);
+        if (bytes === null) return null;
+        return { path: authenticated.path, bytes };
+      }
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return null;
+  }
+
   downloadVersionBytes(fileId: string, revision: number): Promise<{ path: string; bytes: Bytes } | null> {
     return this.#queue(async () => {
       const state = await this.#options.journal.read();
-      if (!isId(fileId)) throw new Error("Invalid file identity");
-      let cursor: string | null = null;
-      do {
-        const page = await this.#options.api.versions(fileId, cursor);
-        if (page.generation !== state.checkpoint?.generation) throw new IntegrityError("Version history has a different generation");
-        const target = page.versions.find((entry) => entry.revision === revision);
-        if (target) {
-          if (target.fileId !== fileId) throw new IntegrityError("Version history contains an unrelated file");
-          if (target.kind === "delete") return null;
-          const authenticated = await this.#options.crypto.authenticate(target);
-          const bytes = await this.#download(target, authenticated);
-          if (bytes === null) return null;
-          return { path: authenticated.path, bytes };
-        }
-        cursor = page.nextCursor;
-      } while (cursor !== null);
-      return null;
+      return this.#fetchVersionBytes(state, fileId, revision);
     });
   }
 
@@ -314,19 +338,39 @@ export class Reconciler {
     });
   }
 
+  async #getLimits(): Promise<VaultLimits> {
+    const ttl = this.#options.cacheLimitsMs ?? 0;
+    const now = this.#options.now?.() ?? Date.now();
+    if (ttl > 0 && this.#cachedLimits !== null && now - this.#cachedLimits.fetchedAt < ttl) {
+      return this.#cachedLimits.value;
+    }
+    const limits = await this.#options.api.limits();
+    if (ttl > 0) this.#cachedLimits = { value: limits, fetchedAt: now };
+    return limits;
+  }
+
   sync(options: SyncOptions = {}): Promise<void> {
     const fullScan = options.fullScan ?? true;
+    const skipCatchUp = options.skipCatchUp ?? false;
     return this.#queue(async () => {
       const state = await this.#options.journal.read();
       state.issueList = state.issueList.filter(({ kind }) => !["unavailable", "integrity", "rollback", "recovery"].includes(kind));
       try {
         await this.#resumeIncoming(state);
-        const limits = await this.#options.api.limits();
-        await this.#catchUp(state, limits, true);
+        const limits = await this.#getLimits();
+        const canSkipCatchUp = skipCatchUp && state.checkpoint !== null && state.snapshot === null &&
+          state.outgoing === null && state.incoming === null && state.recoveryRequested === null;
+        if (!canSkipCatchUp) {
+          await this.#catchUp(state, limits, true);
+        }
         const checked = new Set<string>();
+        let scanCache: UploadScanCache | null = null;
         let pushed = 0;
         for (let attempts = 0;;) {
-          const candidate = await this.#candidate(state, limits, checked, fullScan);
+          if (scanCache === null) {
+            scanCache = { names: await this.#localNames(state), index: this.#indexHeads(state) };
+          }
+          const candidate = await this.#candidate(state, limits, checked, fullScan, scanCache);
           if (candidate === null) break;
           pushed++;
           this.#options.onProgress?.({ phase: "pushing", done: pushed, total: pushed });
@@ -335,8 +379,21 @@ export class Reconciler {
           attempts = outcome !== "conflict" ? 0 : attempts + 1;
           if (outcome === "advanced") {
             checked.add(candidate.localPath);
+            if (candidate.intentId !== undefined) {
+              scanCache = null;
+            } else {
+              const updatedHead = state.heads[candidate.fileId];
+              if (updatedHead && updatedHead.digest !== null) {
+                const key = foldPath(updatedHead.path);
+                scanCache.index.byKey.set(key, { fileId: candidate.fileId, head: updatedHead });
+                for (const prefix of ancestorPrefixes(key)) scanCache.index.ancestors.add(prefix);
+              } else {
+                scanCache = null;
+              }
+            }
             continue;
           }
+          scanCache = null;
           const before = state.checkpoint?.revision ?? -1;
           await this.#catchUp(state, limits);
           if (outcome === "queued") checked.add(candidate.localPath);
@@ -345,6 +402,7 @@ export class Reconciler {
         }
         await this.#save(state);
       } catch (error) {
+        this.#cachedLimits = null;
         if (!(error instanceof Paused)) report(state, error instanceof IntegrityError ? "integrity" : "unavailable");
         this.#options.onEvent?.({ kind: "error", detail: error instanceof Error ? error.message : "Sync failed" });
         await this.#save(state);
@@ -410,11 +468,27 @@ export class Reconciler {
       const startRev = state.checkpoint.revision;
       const totalToPull = Math.max(0, upper - startRev);
       for (;;) {
-        for (const change of page.changes) {
+        const prefetched = new Map<string, PrefetchedVersion>();
+        const canPrefetch = this.#options.interrupt === undefined && page.changes.length > 1;
+        const schedulePrefetch = (fromIndex: number) => {
+          if (!canPrefetch) return;
+          const end = Math.min(page.changes.length, fromIndex + 4);
+          for (let j = fromIndex; j < end; j++) {
+            const upcoming = page.changes[j]!;
+            if (prefetched.has(upcoming.versionId) || upcoming.kind === "delete" || upcoming.blobs.length === 0) continue;
+            if (state.receipts[upcoming.operationId]) continue;
+            prefetched.set(upcoming.versionId, this.#prefetchVersion(upcoming));
+          }
+        };
+        for (let i = 0; i < page.changes.length; i++) {
+          const change = page.changes[i]!;
+          schedulePrefetch(i + 1);
           if (totalToPull > 1) {
             this.#options.onProgress?.({ phase: "pulling", done: Math.max(1, change.revision - startRev), total: totalToPull });
           }
-          await this.#acceptChange(state, change, generation, "change", false);
+          const pre = prefetched.get(change.versionId);
+          prefetched.delete(change.versionId);
+          await this.#acceptChange(state, change, generation, "change", false, pre);
         }
         if (page.nextCursor === null) {
           if (state.checkpoint.revision !== upper) throw new IntegrityError("Change traversal ended before its upper revision");
@@ -490,13 +564,26 @@ export class Reconciler {
 
   async #applySnapshot(state: JournalState, snapshot: PendingSnapshot): Promise<void> {
     if (snapshot.generation === null || snapshot.revision === null || snapshot.namespaceRevision === null) throw new IntegrityError("Incomplete snapshot state");
+    const prefetched = new Map<string, PrefetchedVersion>();
+    const canPrefetch = this.#options.interrupt === undefined && snapshot.entries.length > 1;
     while (snapshot.nextIndex < snapshot.entries.length) {
       const version = snapshot.entries[snapshot.nextIndex];
       if (!version) throw new IntegrityError("Missing snapshot entry");
+      if (canPrefetch) {
+        const end = Math.min(snapshot.entries.length, snapshot.nextIndex + 5);
+        for (let j = snapshot.nextIndex + 1; j < end; j++) {
+          const upcoming = snapshot.entries[j]!;
+          if (prefetched.has(upcoming.versionId) || upcoming.kind === "delete" || upcoming.blobs.length === 0) continue;
+          if (!snapshot.recovery && state.heads[upcoming.fileId]?.versionId === upcoming.versionId) continue;
+          prefetched.set(upcoming.versionId, this.#prefetchVersion(upcoming));
+        }
+      }
       if (snapshot.entries.length > 1) {
         this.#options.onProgress?.({ phase: "pulling", done: snapshot.nextIndex + 1, total: snapshot.entries.length });
       }
-      await this.#acceptChange(state, version, snapshot.generation, "snapshot", snapshot.recovery);
+      const pre = prefetched.get(version.versionId);
+      prefetched.delete(version.versionId);
+      await this.#acceptChange(state, version, snapshot.generation, "snapshot", snapshot.recovery, pre);
     }
     const identified = new Set(snapshot.entries.map(({ fileId }) => fileId));
     for (const [fileId, head] of Object.entries(state.heads)) {
@@ -517,10 +604,33 @@ export class Reconciler {
     await this.#save(state);
   }
 
+  async #prefetchVersion(version: VersionDescriptor): PrefetchedVersion {
+    try {
+      const authenticated = await this.#options.crypto.authenticate(version);
+      if (this.#options.filter) {
+        const decision = this.#options.filter.shouldSync(authenticated.path, version.kind === "delete" ? undefined : authenticated.plaintextBytes);
+        if (!decision.allowed) return { ok: true, authenticated, bytes: null, filtered: true };
+      }
+      const bytes = await this.#download(version, authenticated);
+      return { ok: true, authenticated, bytes, filtered: false };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  }
+
   async #acceptChange(state: JournalState, version: VersionDescriptor, generation: string,
-    mode: PendingIncoming["mode"], recovery: boolean): Promise<void> {
+    mode: PendingIncoming["mode"], recovery: boolean, prefetched?: PrefetchedVersion): Promise<void> {
     const previous = state.heads[version.fileId];
-    const authenticated = await this.#options.crypto.authenticate(version);
+    let authenticated: AuthenticatedVersion;
+    let prefetchedBytes: Bytes | null | undefined;
+    if (prefetched) {
+      const settled = await prefetched;
+      if (!settled.ok) throw settled.error;
+      authenticated = settled.authenticated;
+      if (!settled.filtered) prefetchedBytes = settled.bytes;
+    } else {
+      authenticated = await this.#options.crypto.authenticate(version);
+    }
     if (mode === "change") {
       if (!state.checkpoint || version.revision !== state.checkpoint.revision + 1 || version.expectedFileRevision !== (previous?.revision ?? null)) {
         throw new IntegrityError("Change does not extend the recorded file and vault base");
@@ -565,7 +675,7 @@ export class Reconciler {
         return;
       }
     }
-    const bytes = await this.#download(version, authenticated);
+    const bytes = prefetchedBytes !== undefined ? prefetchedBytes : await this.#download(version, authenticated);
     state.incoming = { bytes, version, generation, path: authenticated.path, digest: bytes === null ? null : await contentDigest(bytes),
       mode, recovery, previousBytes: [], conflicts: [], resolution: null };
     await this.#save(state);
@@ -589,9 +699,34 @@ export class Reconciler {
       (entry.bytes === null) !== (entry.version.kind === "delete") || (entry.bytes === null ? null : await contentDigest(entry.bytes)) !== entry.digest) {
       throw new IntegrityError("Staged incoming journal data is inconsistent");
     }
-    const previousLocalPath = state.heads[entry.version.fileId]?.localPath;
+    const previousHead = state.heads[entry.version.fileId];
+    const previousLocalPath = previousHead?.localPath;
     if (entry.resolution === null) {
-      const apply = new IncomingApply(this.#options.vault, state, () => this.#save(state), (point) => this.#options.interrupt?.(point));
+      const tryAutoMerge = this.#options.autoMergeText?.() && previousHead && previousHead.digest !== null && isAutoMergeablePath(entry.path)
+        ? async (path: string, localBytes: Bytes, remoteBytes: Bytes): Promise<Bytes | null> => {
+            try {
+              const utf8 = new TextDecoder("utf-8", { fatal: true });
+              const localText = utf8.decode(localBytes);
+              const remoteText = utf8.decode(remoteBytes);
+              const base = await this.#fetchVersionBytes(state, entry.version.fileId, previousHead.revision);
+              if (!base) return null;
+              const baseText = utf8.decode(base.bytes);
+              const outcome = merge3(baseText, localText, remoteText);
+              if (outcome.kind !== "merged") return null;
+              this.#options.onEvent?.({ kind: "info", path, detail: "auto-merged" });
+              return new TextEncoder().encode(outcome.text);
+            } catch {
+              return null;
+            }
+          }
+        : undefined;
+      const apply = new IncomingApply(
+        this.#options.vault,
+        state,
+        () => this.#save(state),
+        (point) => this.#options.interrupt?.(point),
+        tryAutoMerge,
+      );
       entry.resolution = await apply.apply(entry);
       await this.#save(state);
     }
@@ -690,17 +825,28 @@ export class Reconciler {
       .map(([, head]) => head.path);
   }
 
-  async #candidate(state: JournalState, limits: VaultLimits, checked: Set<string>, fullScan: boolean): Promise<Candidate | null> {
+  async #candidate(state: JournalState, limits: VaultLimits, checked: Set<string>, fullScan: boolean, scanCache?: UploadScanCache): Promise<Candidate | null> {
     if (!state.checkpoint) throw new IntegrityError("Outbound work requires a verified vault checkpoint");
-    const names = await this.#localNames(state);
-    const index = this.#indexHeads(state);
+    const names = scanCache?.names ?? await this.#localNames(state);
+    const index = scanCache?.index ?? this.#indexHeads(state);
     for (const intent of state.intents) {
       const result = await this.#candidateFromIntent(state, names, intent, limits, index);
       if (result) return result;
       state.intents = state.intents.filter(({ id }) => id !== intent.id);
     }
     const protectedSet = new Set(state.protectedFiles);
-    for (const { localPath, path, key } of names.values()) {
+    const ordered: LocalName[] = [];
+    if (this.#dirty.size > 0) {
+      for (const dirtyPath of this.#dirty) {
+        const entry = names.get(dirtyPath);
+        if (entry && !checked.has(dirtyPath)) ordered.push(entry);
+      }
+    }
+    for (const item of names.values()) {
+      if (this.#dirty.has(item.localPath)) continue;
+      ordered.push(item);
+    }
+    for (const { localPath, path, key } of ordered) {
       if (checked.has(localPath) || protectedSet.has(localPath)) continue;
       const entry = index.byKey.get(key);
       const head = entry?.head;
@@ -854,7 +1000,9 @@ export class Reconciler {
     if (work.generation !== state.checkpoint?.generation) throw new IntegrityError("Outgoing work belongs to a different generation");
     let result;
     try {
-      for (const { id, bytes } of work.chunks) await this.#options.api.upload(id, bytes);
+      await mapConcurrent(work.chunks, 4, async ({ id, bytes }) => {
+        await this.#options.api.upload(id, bytes);
+      });
       result = await this.#options.api.commit(work.request);
     } catch (error) {
       if (!(error instanceof ApiError) || !["revision_conflict", "name_conflict", "stale_operation"].includes(error.code)) throw error;

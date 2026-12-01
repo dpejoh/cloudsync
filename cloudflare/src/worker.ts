@@ -12,9 +12,12 @@ import { R2BlobStore } from "./r2-blobs.ts";
 const obsidianOrigins = ["app://obsidian.md", "capacitor://localhost", "http://localhost", "https://localhost"];
 const browserHeaders = ["authorization", "content-type"];
 const browserMethods = ["GET", "POST", "PUT", "PATCH", "DELETE"];
-const gcIntervalMs = 60 * 60 * 1000;
+const gcIntervalMs = 6 * 60 * 60 * 1000;
 const maxWakeFrameChars = 4096;
 const internalDoHeader = "x-cs-internal-do-name";
+const resolvedVaultCacheTtlMs = 5 * 60 * 1000;
+const externalAuthCacheTtlMs = 60 * 1000;
+const resolvedVaultCache = new Map<string, { targetDoName: string; expiresAt: number }>();
 
 interface WakeAttachment {
   deviceId: string | null;
@@ -86,6 +89,8 @@ export class CloudSyncVault extends DurableObject<Env> {
   #pauseClaimed: (() => void) | null = null;
   #pauseRelease: Promise<void> | null = null;
   #pauseResolve: (() => void) | null = null;
+  #alarmScheduled = false;
+  readonly #externalAuthCache = new Map<string, { authority: Authority; expiresAt: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -100,11 +105,13 @@ export class CloudSyncVault extends DurableObject<Env> {
 
   #initService(blobPrefix: string, primaryDo: string | null): void {
     const requestsPerMinute = this.env.CLOUDSYNC_REQUESTS_PER_MINUTE ? Number(this.env.CLOUDSYNC_REQUESTS_PER_MINUTE) : undefined;
-    this.#blobs = new R2BlobStore(this.env.BLOBS, blobPrefix);
+    const isTestMode = this.env.CLOUDSYNC_TEST_MODE === "1";
+    this.#blobs = new R2BlobStore(this.env.BLOBS, blobPrefix, isTestMode);
     const wrappedBlobs = {
       checkReady: () => this.#blobs.checkReady(),
       install: (key: string, bytes: Uint8Array<ArrayBuffer>) => this.#blobs.install(key, bytes),
       read: (key: string) => this.#blobs.read(key),
+      ...(isTestMode ? {} : { readStream: (key: string, expectedBytes: number) => this.#blobs.readStream(key, expectedBytes) }),
       remove: async (key: string) => {
         if (this.#pausedBlobId !== null && this.#pauseRelease !== null) {
           this.#pauseWasClaimed = true;
@@ -124,6 +131,15 @@ export class CloudSyncVault extends DurableObject<Env> {
       : undefined;
     const authenticateExternal = primaryDo !== null
       ? async (verifier: string): Promise<Authority | null> => {
+          const useCache = this.env.CLOUDSYNC_TEST_MODE !== "1";
+          const now = Date.now();
+          if (useCache) {
+            const cached = this.#externalAuthCache.get(verifier);
+            if (cached && cached.expiresAt > now) {
+              return cached.authority;
+            }
+            if (cached) this.#externalAuthCache.delete(verifier);
+          }
           const stub = this.env.VAULT.get(this.env.VAULT.idFromName(primaryDo));
           const res = await stub.fetch("https://internal/__internal/auth", {
             method: "POST",
@@ -132,6 +148,13 @@ export class CloudSyncVault extends DurableObject<Env> {
           });
           if (!res.ok) return null;
           const body = await res.json() as { authority: Authority | null };
+          if (useCache && body.authority !== null) {
+            if (this.#externalAuthCache.size >= 256) {
+              const oldest = this.#externalAuthCache.keys().next().value;
+              if (oldest !== undefined) this.#externalAuthCache.delete(oldest);
+            }
+            this.#externalAuthCache.set(verifier, { authority: body.authority, expiresAt: now + externalAuthCacheTtlMs });
+          }
           return body.authority;
         }
       : undefined;
@@ -320,19 +343,30 @@ export class CloudSyncVault extends DurableObject<Env> {
       if (attachment?.deviceId) ws.send("pong");
       return;
     }
-    if (attachment?.deviceId) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(message);
     } catch {
-      ws.close(1008, "Invalid auth frame");
+      if (!attachment?.deviceId) ws.close(1008, "Invalid auth frame");
       return;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      ws.close(1008, "Invalid auth frame");
+      if (!attachment?.deviceId) ws.close(1008, "Invalid auth frame");
       return;
     }
-    const { type, credential } = parsed as Record<string, unknown>;
+    const { type, credential, ciphertext } = parsed as Record<string, unknown>;
+    if (attachment?.deviceId) {
+      if (type === "presence" && typeof ciphertext === "string" && ciphertext.length > 0 && ciphertext.length <= 2048) {
+        const payload = JSON.stringify({ type: "presence", deviceId: attachment.deviceId, ciphertext });
+        for (const peer of this.ctx.getWebSockets()) {
+          const peerInfo = peer.deserializeAttachment() as WakeAttachment | null;
+          if (peerInfo?.deviceId && peerInfo.deviceId !== attachment.deviceId) {
+            try { peer.send(payload); } catch { /* closing */ }
+          }
+        }
+      }
+      return;
+    }
     if (type !== "auth") {
       ws.close(1008, "Authentication required");
       return;
@@ -343,19 +377,67 @@ export class CloudSyncVault extends DurableObject<Env> {
       ws.close(1008, "Unauthenticated");
       return;
     }
+    const wasOnline = this.#distinctOnlineDevices(ws).has(authenticated.deviceId);
     ws.serializeAttachment({ deviceId: authenticated.deviceId } satisfies WakeAttachment);
+    const distinctDevices = this.#distinctOnlineDevices();
     ws.send(JSON.stringify({
       type: "ready",
       revision: authenticated.revision,
       generation: authenticated.generation,
+      peers: Math.max(0, distinctDevices.size - 1),
     }));
+    if (!wasOnline) {
+      this.#broadcastPeerCounts(undefined, authenticated.deviceId);
+    }
+  }
+
+  #distinctOnlineDevices(excludeWs?: WebSocket): Set<string> {
+    const ids = new Set<string>();
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === excludeWs) continue;
+      const info = socket.deserializeAttachment() as WakeAttachment | null;
+      if (info?.deviceId) ids.add(info.deviceId);
+    }
+    return ids;
+  }
+
+  #broadcastPeerCounts(excludeWs?: WebSocket, excludeDeviceId?: string): void {
+    const distinct = this.#distinctOnlineDevices(excludeWs);
+    const count = Math.max(0, distinct.size - 1);
+    const payload = JSON.stringify({ type: "peers", count });
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === excludeWs) continue;
+      const info = socket.deserializeAttachment() as WakeAttachment | null;
+      if (info?.deviceId && info.deviceId !== excludeDeviceId) {
+        try { socket.send(payload); } catch { /* closing */ }
+      }
+    }
+  }
+
+  #broadcastPresenceGone(ws: WebSocket): void {
+    const attachment = ws.deserializeAttachment() as WakeAttachment | null;
+    if (!attachment?.deviceId) return;
+    const goneId = attachment.deviceId;
+    const remaining = this.#distinctOnlineDevices(ws);
+    if (remaining.has(goneId)) return;
+    const payload = JSON.stringify({ type: "presence_gone", deviceId: goneId });
+    for (const peer of this.ctx.getWebSockets()) {
+      if (peer === ws) continue;
+      const peerInfo = peer.deserializeAttachment() as WakeAttachment | null;
+      if (peerInfo?.deviceId && peerInfo.deviceId !== goneId) {
+        try { peer.send(payload); } catch { /* closing */ }
+      }
+    }
+    this.#broadcastPeerCounts(ws);
   }
 
   webSocketClose(ws: WebSocket): void {
+    this.#broadcastPresenceGone(ws);
     try { ws.close(); } catch { /* already closed */ }
   }
 
   webSocketError(ws: WebSocket): void {
+    this.#broadcastPresenceGone(ws);
     try { ws.close(1011, "Socket error"); } catch { /* already closed */ }
   }
 
@@ -374,6 +456,11 @@ export class CloudSyncVault extends DurableObject<Env> {
   }
 
   #closeRevoked(deviceId: string): void {
+    for (const [key, entry] of this.#externalAuthCache) {
+      if (entry.authority.kind === "device" && entry.authority.deviceId === deviceId) {
+        this.#externalAuthCache.delete(key);
+      }
+    }
     for (const ws of this.ctx.getWebSockets()) {
       const attachment = ws.deserializeAttachment() as WakeAttachment | null;
       if (attachment?.deviceId === deviceId) {
@@ -383,13 +470,15 @@ export class CloudSyncVault extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    this.#alarmScheduled = false;
     await this.#service.collectGarbage();
   }
 
   async #scheduleAlarm(): Promise<void> {
-    if (this.env.CLOUDSYNC_TEST_MODE === "1") return;
+    if (this.env.CLOUDSYNC_TEST_MODE === "1" || this.#alarmScheduled) return;
     const existing = await this.ctx.storage.getAlarm();
     if (existing === null) await this.ctx.storage.setAlarm(Date.now() + gcIntervalMs);
+    this.#alarmScheduled = true;
   }
 
   async #handleTestControl(pathname: string, request: Request): Promise<Response> {
@@ -468,7 +557,7 @@ export default {
             "access-control-allow-origin": origin,
             "access-control-allow-methods": browserMethods.join(", "),
             "access-control-allow-headers": browserHeaders.join(", "),
-            "access-control-max-age": "600",
+            "access-control-max-age": "7200",
           },
         });
       }
@@ -483,12 +572,33 @@ export default {
       if (!vaultId || !rest || !isId(vaultId)) {
         return withCors(Response.json({ error: "invalid_input" }, { status: 400 }), origin);
       }
-      const resolveUrl = `https://internal/__internal/resolve-vault?vaultId=${encodeURIComponent(vaultId)}&primaryDo=${encodeURIComponent(primaryDo)}`;
-      const resolved = await primaryStub.fetch(resolveUrl);
-      if (!resolved.ok) {
-        return withCors(resolved, origin);
+      const cacheKey = `${primaryDo}:${vaultId}`;
+      const useCache = env.CLOUDSYNC_TEST_MODE !== "1";
+      const now = Date.now();
+      let targetDoName: string | undefined;
+      if (useCache) {
+        const cached = resolvedVaultCache.get(cacheKey);
+        if (cached && cached.expiresAt > now) {
+          targetDoName = cached.targetDoName;
+        } else if (cached) {
+          resolvedVaultCache.delete(cacheKey);
+        }
       }
-      const { targetDoName } = await resolved.json() as { targetDoName: string };
+      if (!targetDoName) {
+        const resolveUrl = `https://internal/__internal/resolve-vault?vaultId=${encodeURIComponent(vaultId)}&primaryDo=${encodeURIComponent(primaryDo)}`;
+        const resolved = await primaryStub.fetch(resolveUrl);
+        if (!resolved.ok) {
+          return withCors(resolved, origin);
+        }
+        ({ targetDoName } = await resolved.json() as { targetDoName: string });
+        if (useCache) {
+          if (resolvedVaultCache.size >= 256) {
+            const oldest = resolvedVaultCache.keys().next().value;
+            if (oldest !== undefined) resolvedVaultCache.delete(oldest);
+          }
+          resolvedVaultCache.set(cacheKey, { targetDoName, expiresAt: now + resolvedVaultCacheTtlMs });
+        }
+      }
       const rewrittenUrl = new URL(request.url);
       rewrittenUrl.pathname = `/v1/vault/${rest}`;
       const targetStub = env.VAULT.get(env.VAULT.idFromName(targetDoName));
