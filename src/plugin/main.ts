@@ -1,20 +1,22 @@
-import { FileSystemAdapter, MarkdownView, Notice, Platform, Plugin, TFile, requestUrl } from "obsidian";
-import type { EditorView } from "@codemirror/view";
+import { FileSystemAdapter, Notice, Platform, Plugin, TFile } from "obsidian";
 import {
   ApiError, VaultApi, fetchAuthParams, fetchRecoveryKey, listAccountDevices, loginWithPassword,
-  recoverAccountPassword, redeemDevice, revokeAccountDevice,
+  recoverAccountPassword, redeemDevice, revokeAccountDevice, signupUser,
 } from "../client/api.ts";
-import type { VaultTransport } from "../client/api.ts";
 import { IntegrityError, VaultCrypto } from "../client/crypto.ts";
 import { SyncFilter, normalizeExcludedFolders } from "../client/filter.ts";
 import { DurableJournal } from "../client/journal.ts";
 import type { Bytes } from "../client/journal.ts";
-import { merge3 } from "../client/merge.ts";
 import { PortablePaths } from "../client/paths.ts";
 import { Reconciler } from "../client/reconcile.ts";
 import type { DeletedFileEntry, SyncProgress } from "../client/reconcile.ts";
-import type { AuthParamsResponse, AuthTotpBeginResponse, Device } from "../protocol/v1.ts";
+import type {
+  AdminInviteResponse, AdminUpdateUserRequest, AdminUserSummary,
+  AuthParamsResponse, AuthTotpBeginResponse, Device,
+} from "../protocol/v1.ts";
+import { isUsername, normalizeUsername } from "../protocol/validation.ts";
 import { ActivityLog } from "./activity-log.ts";
+import { CursorPresenceController } from "./cursor-controller.ts";
 import { EncryptedIndexedJournal } from "./indexed-journal.ts";
 import {
   createPairingBundle, createRecoveryKit, decryptVaultName, defaultAttachmentFilters,
@@ -26,73 +28,30 @@ import {
 } from "./key-wrap.ts";
 import type { AttachmentFilters, ConfigSyncOptions, DeviceProfile, SyncPace } from "./key-wrap.ts";
 import { ObsidianVault, leafPaths } from "./obsidian-vault.ts";
-import { createLiveCursorExtension, setRemoteCursorsEffect } from "./live-cursors.ts";
-import type { LocalCursorPosition } from "./live-cursors.ts";
-import { colorForDevice, derivePresenceKey, openPresence, quickDocHash, quickDocHashDoc, sealPresence } from "./presence.ts";
-import type { PresencePayload, RemoteCursor } from "./presence.ts";
+import { createLiveCursorExtension } from "./live-cursors.ts";
+import { derivePresenceKey } from "./presence.ts";
 import { ForegroundScheduler } from "./scheduler.ts";
 import type { EffectivePace, SyncRunHints } from "./scheduler.ts";
 import {
   clearUnlockedSession, hasOsKeychain, loadUnlockedSession, saveUnlockedSession,
 } from "./session-store.ts";
-import { CloudSyncSettings } from "./ui.ts";
 import {
-  ConflictResolveModal, DeletedFilesModal, IssuesModal, SyncLogModal, UnlockModal,
-  VaultHealthModal, VersionsModal,
-} from "./ui-modals.ts";
+  authenticatedTransport, defaultDeviceName, defaultObsidianTransport, reserveDevice,
+} from "./transport.ts";
+import type {
+  ConflictPair, DecryptedVaultChoice, PendingVaultBind, VaultHealthReport, VaultStorageSummary,
+} from "./types.ts";
+import { CloudSyncSettings } from "./ui.ts";
+import { UnlockModal } from "./modals/account.ts";
+import {
+  ConflictResolveModal, DeletedFilesModal, IssuesModal, SyncLogModal, VaultHealthModal, VersionsModal,
+} from "./modals/history.ts";
+import {
+  buildVaultHealthReport, getVaultStorageSummary, listVaultConflicts, openFilesSideBySide, resolveVaultConflict,
+} from "./vault-diagnostics.ts";
 import { WakeClient } from "./wake-client.ts";
 
-export interface DecryptedVaultChoice {
-  vaultId: string;
-  name: string | null;
-  revision: number;
-  blobBytes: number;
-  isPrimary: boolean;
-}
-
-export interface PendingVaultBind {
-  origin: string;
-  localVaultName: string;
-  deviceName: string;
-  primaryVaultId: string;
-  matchedVault: DecryptedVaultChoice | null;
-  preferredVault: DecryptedVaultChoice | null;
-  vaults: DecryptedVaultChoice[];
-  confirm(choice: { kind: "existing"; vaultId: string; name: string } | { kind: "create"; name: string }): Promise<void>;
-  cancel(): void;
-}
-
-export interface VaultStorageSummary {
-  vaultId: string;
-  revision: number;
-  blobBytes: number;
-  quotaBytes: number;
-}
-
-export interface ConflictPair {
-  originalPath: string;
-  conflictPath: string;
-}
-
-export interface VaultHealthReport {
-  localFileCount: number;
-  syncedCount: number;
-  deletedCount: number;
-  filteredCount: number;
-  heldCount: number;
-  missingCount: number;
-  conflictCount: number;
-  checkpointRevision: number | null;
-  remoteRevision: number | null;
-  blobBytes: number | null;
-  quotaBytes: number | null;
-  liveConnected: boolean;
-  activePeers: number;
-  syncPace: SyncPace;
-  effectivePace: EffectivePace;
-  autoMergeEnabled: boolean;
-  liveCursorsEnabled: boolean;
-}
+export type { ConflictPair, DecryptedVaultChoice, PendingVaultBind, VaultHealthReport, VaultStorageSummary };
 
 interface ActiveDevice {
   engine: Reconciler;
@@ -113,93 +72,6 @@ interface ActiveDevice {
   knownRemote: { generation: string; revision: number } | null;
 }
 
-async function reserveDevice(deviceId: string): Promise<() => void> {
-  if (!navigator.locks) throw new Error("This Obsidian runtime does not support exclusive journal access");
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => { release = resolve; });
-  return new Promise((resolve, reject) => {
-    void navigator.locks.request(`cloudsync-device-${deviceId}`, { ifAvailable: true }, async (lock) => {
-      if (!lock) { reject(new Error("This CloudSync device is active in another window")); return; }
-      resolve(release);
-      await held;
-    }).catch(reject);
-  });
-}
-
-function obsidianTransport(lifecycle?: AbortSignal): VaultTransport {
-  return async (request) => {
-    lifecycle?.throwIfAborted();
-    const signal = lifecycle && typeof AbortSignal.any === "function"
-      ? AbortSignal.any([request.signal, lifecycle])
-      : request.signal;
-    signal.throwIfAborted();
-
-    if (typeof requestUrl !== "function") {
-      return fetch(new Request(request, { signal }));
-    }
-
-    const headers: Record<string, string> = {};
-    let contentType: string | undefined;
-    request.headers.forEach((value, key) => {
-      if (key.toLowerCase() === "content-type") contentType = value;
-      else headers[key] = value;
-    });
-
-    let body: string | ArrayBuffer | undefined;
-    if (request.method !== "GET" && request.method !== "HEAD" && request.body !== null) {
-      body = contentType?.toLowerCase().startsWith("application/json")
-        ? await request.text()
-        : await request.arrayBuffer();
-    }
-
-    let onAbort: (() => void) | undefined;
-    const abortPromise = new Promise<never>((_resolve, reject) => {
-      if (signal.aborted) {
-        reject(signal.reason instanceof Error ? signal.reason : new Error("Request aborted"));
-        return;
-      }
-      onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Request aborted"));
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-
-    try {
-      const response = await Promise.race([
-        requestUrl({
-          url: request.url,
-          method: request.method,
-          headers,
-          ...(contentType !== undefined ? { contentType } : {}),
-          ...(body !== undefined ? { body } : {}),
-          throw: false,
-        }),
-        abortPromise,
-      ]);
-      const nullBody = response.status === 204 || response.status === 205 || response.status === 304 || response.status === 101;
-      return new Response(nullBody ? null : response.arrayBuffer, {
-        status: response.status,
-        headers: response.headers,
-      });
-    } finally {
-      if (onAbort) signal.removeEventListener("abort", onAbort);
-    }
-  };
-}
-
-const defaultObsidianTransport = obsidianTransport();
-
-function authenticatedTransport(lifecycle: AbortSignal): VaultTransport {
-  return obsidianTransport(lifecycle);
-}
-
-function defaultDeviceName(): string {
-  if (Platform.isAndroidApp) return "Android";
-  if (Platform.isIosApp) return "iOS";
-  if (Platform.isMacOS) return "Mac";
-  if (Platform.isWin) return "Windows";
-  if (Platform.isLinux) return "Linux";
-  return "Obsidian Device";
-}
-
 export default class CloudSyncPlugin extends Plugin {
   readonly activityLog = new ActivityLog(500);
   #profile: DeviceProfile | null = null;
@@ -215,16 +87,33 @@ export default class CloudSyncPlugin extends Plugin {
   #bootstrapConflict = false;
   #notifiedConflicts = new Set<string>();
   #statusListeners = new Set<() => void>();
-  #remoteCursors = new Map<string, RemoteCursor>();
-  #pendingRemoteCursors = new Map<string, RemoteCursor>();
-  #cursorThrottleTimer: ReturnType<typeof setTimeout> | undefined;
-  #cursorCleanupTimer: ReturnType<typeof setInterval> | undefined;
-  #fastSaveTimer: ReturnType<typeof setTimeout> | undefined;
-  #fastSaveMaxTimer: ReturnType<typeof setTimeout> | undefined;
-  #pendingCursor: { path: string | null; pos: LocalCursorPosition; docHash?: string } | null = null;
-  #lastCursorSentAt = 0;
-  #lastActivePath: string | null = null;
-  readonly #docHashCache = new WeakMap<object, string>();
+  readonly #cursors: CursorPresenceController;
+
+  constructor(app: Plugin["app"], manifest: Plugin["manifest"]) {
+    super(app, manifest);
+    this.#cursors = new CursorPresenceController({
+      app: this.app,
+      isUnlocked: () => this.unlocked,
+      isLiveConnected: () => this.liveConnected,
+      isLiveCursorsEnabled: () => this.liveCursorsEnabled,
+      isLivePushBurstActive: () => this.livePushBurstActive,
+      shouldSendLiveCursors: () => this.shouldSendLiveCursors,
+      isMutating: (path) => this.#session?.vaultAdapter.isMutating(path) ?? false,
+      getPresenceContext: () => {
+        const session = this.#session;
+        const profile = this.#profile;
+        if (!session || !profile) return null;
+        return {
+          presenceKey: session.presenceKey,
+          vaultId: profile.vaultId,
+          deviceId: profile.deviceId,
+          deviceName: profile.deviceName ?? defaultDeviceName(),
+          sendPresence: (ciphertext) => session.wake.sendPresence(ciphertext),
+        };
+      },
+      flushLocal: () => this.#scheduler?.flushLocal(),
+    });
+  }
 
   get connected(): boolean { return this.#profile !== null; }
   get unlocked(): boolean { return this.#session !== null; }
@@ -259,6 +148,7 @@ export default class CloudSyncPlugin extends Plugin {
     origin: string;
     vaultId: string;
     primaryVaultId: string;
+    username?: string;
     vaultName: string;
     deviceId: string;
     deviceName: string;
@@ -271,6 +161,7 @@ export default class CloudSyncPlugin extends Plugin {
       origin: this.#profile.origin,
       vaultId: this.#profile.vaultId,
       primaryVaultId: this.#profile.primaryVaultId ?? this.#profile.vaultId,
+      ...(this.#profile.username ? { username: this.#profile.username } : {}),
       vaultName: this.#profile.vaultName ?? this.app.vault.getName(),
       deviceId: this.#profile.deviceId,
       deviceName: this.#profile.deviceName ?? defaultDeviceName(),
@@ -316,8 +207,8 @@ export default class CloudSyncPlugin extends Plugin {
     } });
     this.addCommand({ id: "activity-log", name: "View sync activity log", callback: () => new SyncLogModal(this.app, this).open() });
     this.addRibbonIcon("refresh-cw", "CloudSync status", () => this.#openPrimaryModal());
-    this.registerEditorExtension(createLiveCursorExtension((view, pos, docChanged) => this.#onEditorUpdate(view, pos, docChanged)));
-    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.#onActiveLeafChange()));
+    this.registerEditorExtension(createLiveCursorExtension((view, pos, docChanged) => this.#cursors.onEditorUpdate(view, pos, docChanged)));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.#cursors.onActiveLeafChange()));
 
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
       if (!(file instanceof TFile) || !this.#session) return;
@@ -537,13 +428,15 @@ export default class CloudSyncPlugin extends Plugin {
     stayUnlocked?: boolean;
     preferredVaultId?: string;
     ownerCredential?: string;
+    username?: string;
     primaryId: string;
     deviceId: string;
     deviceCredential: string;
     masterKey: Bytes;
   }): Promise<PendingVaultBind> {
     const { origin, passphrase, deviceName, primaryId, deviceId, deviceCredential, masterKey } = input;
-    const primaryApi = new VaultApi(origin, deviceCredential, defaultObsidianTransport);
+    const username = input.username;
+    const primaryApi = new VaultApi(origin, deviceCredential, defaultObsidianTransport, undefined, username);
     let remoteVaults: DecryptedVaultChoice[] = [];
     try {
       const { vaults } = await primaryApi.listVaults();
@@ -601,7 +494,7 @@ export default class CloudSyncPlugin extends Plugin {
           const targetKey = await deriveVaultKey(masterKey, primaryId, targetVaultId);
           try {
             const verifier = await VaultCrypto.importKey(targetVaultId, targetKey, paths);
-            const targetApi = new VaultApi(origin, deviceCredential, defaultObsidianTransport, targetVaultId);
+            const targetApi = new VaultApi(origin, deviceCredential, defaultObsidianTransport, targetVaultId, username);
             await targetApi.confirmKey(await verifier.bootstrapProof(), true);
           } finally {
             targetKey.fill(0);
@@ -617,6 +510,7 @@ export default class CloudSyncPlugin extends Plugin {
               deviceCredential,
               defaultObsidianTransport,
               targetVaultId === primaryId ? undefined : targetVaultId,
+              username,
             );
             await targetApi.confirmKey(await verifier.bootstrapProof(), false);
             const existingSummary = remoteVaults.find((v) => v.vaultId === targetVaultId);
@@ -636,6 +530,7 @@ export default class CloudSyncPlugin extends Plugin {
           origin,
           vaultId: targetVaultId,
           primaryVaultId: primaryId,
+          ...(username ? { username } : {}),
           vaultName,
           deviceId,
           deviceName,
@@ -676,6 +571,7 @@ export default class CloudSyncPlugin extends Plugin {
     stayUnlocked?: boolean;
     preferredVaultId?: string;
     ownerCredential?: string;
+    username?: string;
   }): Promise<PendingVaultBind> {
     if (this.#profile !== null || this.#profileInvalid || this.#busy) {
       throw new Error("This vault already has a CloudSync profile or setup is in progress");
@@ -684,10 +580,14 @@ export default class CloudSyncPlugin extends Plugin {
     try {
       const origin = serviceOrigin(input.origin);
       validatePassphrase(input.passphrase);
+      const username = input.username?.trim() ? normalizeUsername(input.username) : undefined;
+      if (username !== undefined && !isUsername(username)) {
+        throw new Error("Enter a valid username (3-32 lowercase letters, digits, ., _, -)");
+      }
       const deviceName = (input.deviceName ?? "").trim() || defaultDeviceName();
       const recovery = await openRecoveryKit(input.kit, input.passphrase);
       const masterKey = recovery.key.slice();
-      const registration = await redeemDevice(origin, input.invitation.trim(), defaultObsidianTransport, deviceName);
+      const registration = await redeemDevice(origin, input.invitation.trim(), defaultObsidianTransport, deviceName, username);
       if (recovery.vaultId !== registration.vaultId) {
         masterKey.fill(0);
         throw new Error("The recovery kit belongs to a different service");
@@ -696,6 +596,7 @@ export default class CloudSyncPlugin extends Plugin {
         origin,
         passphrase: input.passphrase,
         deviceName,
+        ...(username ? { username } : {}),
         ...(input.stayUnlocked !== undefined ? { stayUnlocked: input.stayUnlocked } : {}),
         ...(input.preferredVaultId ? { preferredVaultId: input.preferredVaultId } : {}),
         ...(input.ownerCredential ? { ownerCredential: input.ownerCredential } : {}),
@@ -710,13 +611,88 @@ export default class CloudSyncPlugin extends Plugin {
     }
   }
 
-  async getAccountParams(rawOrigin?: string): Promise<AuthParamsResponse> {
+  async getAccountParams(rawOrigin?: string, rawUsername?: string): Promise<AuthParamsResponse> {
     const origin = serviceOrigin(rawOrigin ?? this.#profile?.origin ?? "");
-    return fetchAuthParams(origin, defaultObsidianTransport);
+    const raw = rawUsername !== undefined ? rawUsername.trim() : this.#profile?.username;
+    const username = raw ? normalizeUsername(raw) : undefined;
+    return fetchAuthParams(origin, defaultObsidianTransport, username);
+  }
+
+  async signupAndActivate(input: {
+    origin: string;
+    inviteCode: string;
+    username: string;
+    password: string;
+    deviceName?: string;
+    stayUnlocked?: boolean;
+  }): Promise<{ recoveryCode: string; quotaBytes: number }> {
+    if (this.#profile !== null || this.#profileInvalid || this.#busy) {
+      throw new Error("This vault already has a CloudSync profile or setup is in progress");
+    }
+    this.#busy = true;
+    const masterKey = newVaultKey();
+    try {
+      const origin = serviceOrigin(input.origin);
+      const username = normalizeUsername(input.username);
+      if (!isUsername(username)) {
+        throw new Error("Enter a username (3-32 chars, letters/digits/._-, starting and ending with a letter or digit)");
+      }
+      if (input.password.length < 12) {
+        throw new Error("Choose an account password of at least 12 characters");
+      }
+      const inviteCode = input.inviteCode.trim();
+      if (!inviteCode) {
+        throw new Error("Enter the account invite code from your server admin");
+      }
+      const deviceName = (input.deviceName ?? "").trim() || defaultDeviceName();
+      const vaultId = crypto.randomUUID();
+      const { recoveryCode, setup } = await prepareAccountSetup(masterKey, vaultId, input.password);
+      const paths = new PortablePaths([this.app.vault.configDir], {
+        allowSafeConfigSync: true,
+        configDir: this.app.vault.configDir,
+      });
+      const verifier = await VaultCrypto.importKey(vaultId, masterKey, paths);
+      const keyProof = await verifier.bootstrapProof();
+      const signup = await signupUser(origin, {
+        inviteCode,
+        username,
+        vaultId,
+        keyProof,
+        ...setup,
+        deviceName,
+      }, defaultObsidianTransport);
+
+      const vaultName = this.app.vault.getName();
+      const primaryApi = new VaultApi(origin, signup.deviceCredential, defaultObsidianTransport, undefined, username);
+      const encName = await encryptVaultName(masterKey, signup.vaultId, vaultName);
+      await primaryApi.updateVaultName(signup.vaultId, encName).catch(() => {});
+
+      const profile = await wrapDevice({
+        origin,
+        vaultId: signup.vaultId,
+        primaryVaultId: signup.vaultId,
+        username,
+        vaultName,
+        deviceId: signup.deviceId,
+        deviceName,
+        localScope: this.#localScope(),
+        stayUnlocked: Boolean(input.stayUnlocked),
+      }, input.password, masterKey, signup.deviceCredential, null);
+      await this.#activate(profile, masterKey, signup.deviceCredential, true);
+      if (input.stayUnlocked) {
+        await saveUnlockedSession(profile.deviceId, masterKey, signup.deviceCredential).catch(() => {});
+      }
+      this.activityLog.record({ kind: "info", detail: `Signed up as @${username}` });
+      return { recoveryCode, quotaBytes: signup.quotaBytes };
+    } finally {
+      masterKey.fill(0);
+      this.#busy = false;
+    }
   }
 
   async inspectLoginForBind(input: {
     origin: string;
+    username?: string;
     password: string;
     totpCode?: string;
     deviceName?: string;
@@ -728,8 +704,13 @@ export default class CloudSyncPlugin extends Plugin {
     this.#busy = true;
     try {
       const origin = serviceOrigin(input.origin);
+      const rawUsername = input.username?.trim();
+      const username = rawUsername ? normalizeUsername(rawUsername) : undefined;
+      if (username !== undefined && !isUsername(username)) {
+        throw new Error("Enter a valid username (or leave blank for a single-user server)");
+      }
       const deviceName = (input.deviceName ?? "").trim() || defaultDeviceName();
-      const params = await fetchAuthParams(origin, defaultObsidianTransport);
+      const params = await fetchAuthParams(origin, defaultObsidianTransport, username);
       if (!params.configured || !params.authSalt) {
         throw new Error("Password login is not enabled on this server yet. Enable it from an already-connected device or set up with an invitation.");
       }
@@ -741,12 +722,13 @@ export default class CloudSyncPlugin extends Plugin {
         authSecret,
         ...(input.totpCode?.trim() ? { totpCode: input.totpCode.trim() } : {}),
         deviceName,
-      }, defaultObsidianTransport);
+      }, defaultObsidianTransport, username);
       const masterKey = await unwrapMasterKeyFromServer(login.wrappedMasterKey, login.vaultId, wrapKey, "account");
       return await this.#buildPendingBind({
         origin,
         passphrase: input.password,
         deviceName,
+        ...(username ? { username } : {}),
         ...(input.stayUnlocked !== undefined ? { stayUnlocked: input.stayUnlocked } : {}),
         primaryId: login.vaultId,
         deviceId: login.deviceId,
@@ -761,6 +743,7 @@ export default class CloudSyncPlugin extends Plugin {
 
   async recoverAccountAndBind(input: {
     origin: string;
+    username?: string;
     recoveryCode: string;
     newPassword: string;
     totpCode?: string;
@@ -773,10 +756,15 @@ export default class CloudSyncPlugin extends Plugin {
     this.#busy = true;
     try {
       const origin = serviceOrigin(input.origin);
+      const rawUsername = input.username?.trim();
+      const username = rawUsername ? normalizeUsername(rawUsername) : undefined;
+      if (username !== undefined && !isUsername(username)) {
+        throw new Error("Enter a valid username (or leave blank for a single-user server)");
+      }
       validatePassphrase(input.newPassword);
       const deviceName = (input.deviceName ?? "").trim() || defaultDeviceName();
       const normalizedCode = normalizeRecoveryCode(input.recoveryCode);
-      const params = await fetchAuthParams(origin, defaultObsidianTransport);
+      const params = await fetchAuthParams(origin, defaultObsidianTransport, username);
       if (!params.configured || !params.recoverySalt) {
         throw new Error("Account recovery is not configured on this server");
       }
@@ -787,7 +775,7 @@ export default class CloudSyncPlugin extends Plugin {
       const bundle = await fetchRecoveryKey(origin, {
         recoveryAuthSecret: recoveryKeys.authSecret,
         ...(input.totpCode?.trim() ? { totpCode: input.totpCode.trim() } : {}),
-      }, defaultObsidianTransport);
+      }, defaultObsidianTransport, username);
       const masterKey = await unwrapMasterKeyFromServer(bundle.recoveryWrappedKey, bundle.vaultId, recoveryKeys.wrapKey, "recovery");
       const newPassKeys = await deriveAccountKeys(input.newPassword);
       const newWrappedMasterKey = await wrapMasterKeyForServer(masterKey, bundle.vaultId, newPassKeys.wrapKey, "account");
@@ -798,11 +786,12 @@ export default class CloudSyncPlugin extends Plugin {
         authSecret: newPassKeys.authSecret,
         wrappedMasterKey: newWrappedMasterKey,
         deviceName,
-      }, defaultObsidianTransport);
+      }, defaultObsidianTransport, username);
       return await this.#buildPendingBind({
         origin,
         passphrase: input.newPassword,
         deviceName,
+        ...(username ? { username } : {}),
         ...(input.stayUnlocked !== undefined ? { stayUnlocked: input.stayUnlocked } : {}),
         primaryId: redeemed.vaultId,
         deviceId: redeemed.deviceId,
@@ -903,26 +892,26 @@ export default class CloudSyncPlugin extends Plugin {
   async listDevicesWithPassword(password: string, totpCode?: string): Promise<Device[]> {
     const profile = this.#profile;
     if (!profile) throw new Error("Set up a device first");
-    const params = await fetchAuthParams(profile.origin, defaultObsidianTransport);
+    const params = await fetchAuthParams(profile.origin, defaultObsidianTransport, profile.username);
     if (!params.configured || !params.authSalt) throw new Error("Account login is not configured on this server");
     const { authSecret } = await deriveAccountKeys(password, params.authSalt);
     const { devices } = await listAccountDevices(profile.origin, {
       authSecret,
       ...(totpCode?.trim() ? { totpCode: totpCode.trim() } : {}),
-    }, defaultObsidianTransport);
+    }, defaultObsidianTransport, profile.username);
     return devices;
   }
 
   async revokeDeviceWithPassword(deviceId: string, password: string, totpCode?: string): Promise<void> {
     const profile = this.#profile;
     if (!profile) throw new Error("Set up a device first");
-    const params = await fetchAuthParams(profile.origin, defaultObsidianTransport);
+    const params = await fetchAuthParams(profile.origin, defaultObsidianTransport, profile.username);
     if (!params.configured || !params.authSalt) throw new Error("Account login is not configured on this server");
     const { authSecret } = await deriveAccountKeys(password, params.authSalt);
     await revokeAccountDevice(profile.origin, deviceId, {
       authSecret,
       ...(totpCode?.trim() ? { totpCode: totpCode.trim() } : {}),
-    }, defaultObsidianTransport);
+    }, defaultObsidianTransport, profile.username);
   }
 
   async unlock(passphrase: string, rememberSession?: boolean): Promise<void> {
@@ -992,17 +981,15 @@ export default class CloudSyncPlugin extends Plugin {
     await this.saveData(next);
     this.#profile = next;
     if (patch.liveCursors === false || patch.syncPace === "eco") {
-      this.#clearFastSaveTimers();
-      this.#remoteCursors.clear();
-      this.#pendingRemoteCursors.clear();
-      this.#dispatchRemoteCursors();
+      this.#cursors.clearFastSaveTimers();
+      this.#cursors.clearRemoteCursors();
       if (this.activePeerCount > 0) {
-        void this.#sendPresenceNow({ path: null, line: 0, ch: 0, deviceName: next.deviceName ?? defaultDeviceName(), ts: Date.now() });
+        this.#cursors.sendClearPresence();
       }
     } else if (patch.liveCursors === true || patch.syncPace !== undefined) {
-      if (!this.livePushBurstActive) this.#clearFastSaveTimers();
-      this.#dispatchRemoteCursors();
-      if (this.shouldSendLiveCursors) this.#broadcastCurrentCursor();
+      if (!this.livePushBurstActive) this.#cursors.clearFastSaveTimers();
+      this.#cursors.dispatch();
+      if (this.shouldSendLiveCursors) this.#cursors.broadcastCurrentCursor();
     }
     session.filter.update({
       excludedFolders: next.excludedFolders ?? [],
@@ -1066,8 +1053,8 @@ export default class CloudSyncPlugin extends Plugin {
       const lifecycle = new AbortController();
       const transport = authenticatedTransport(lifecycle.signal);
       const routeVaultId = profile.vaultId === primaryVaultId ? undefined : profile.vaultId;
-      const api = new VaultApi(profile.origin, credential, transport, routeVaultId);
-      const primaryApi = routeVaultId === undefined ? api : new VaultApi(profile.origin, credential, transport);
+      const api = new VaultApi(profile.origin, credential, transport, routeVaultId, profile.username);
+      const primaryApi = routeVaultId === undefined ? api : new VaultApi(profile.origin, credential, transport, undefined, profile.username);
       const vaultAdapter = new ObsidianVault(vault, () => filter.configSync);
       const engine = new Reconciler({
         api,
@@ -1099,6 +1086,7 @@ export default class CloudSyncPlugin extends Plugin {
         origin: profile.origin,
         credential,
         ...(routeVaultId === undefined ? {} : { vaultId: routeVaultId }),
+        ...(profile.username === undefined ? {} : { username: profile.username }),
         onWake: ({ revision, generation }) => {
           const activeSession = this.#session;
           if (activeSession) activeSession.knownRemote = { revision, generation };
@@ -1112,10 +1100,8 @@ export default class CloudSyncPlugin extends Plugin {
           this.activityLog.record({ kind: "info", detail: connected ? "Live push connected" : "Live push disconnected" });
           if (!connected) {
             if (this.#session) this.#session.knownRemote = null;
-            this.#clearFastSaveTimers();
-            this.#remoteCursors.clear();
-            this.#pendingRemoteCursors.clear();
-            this.#dispatchRemoteCursors();
+            this.#cursors.clearFastSaveTimers();
+            this.#cursors.clearRemoteCursors();
           }
           this.#scheduler?.rescheduleIdle();
           this.#renderStatusBar();
@@ -1127,29 +1113,23 @@ export default class CloudSyncPlugin extends Plugin {
               this.activityLog.record({ kind: "info", detail: `${count} active ${count === 1 ? "peer" : "peers"} online, live sync active` });
               this.#scheduler?.flushLocal();
             }
-            if (this.shouldSendLiveCursors) this.#broadcastCurrentCursor();
+            if (this.shouldSendLiveCursors) this.#cursors.broadcastCurrentCursor();
           } else {
             if (this.syncPace === "auto") {
               this.activityLog.record({ kind: "info", detail: "No other active devices, quiet sync active" });
             }
-            if (!this.livePushBurstActive) this.#clearFastSaveTimers();
-            if (this.#remoteCursors.size > 0 || this.#pendingRemoteCursors.size > 0) {
-              this.#remoteCursors.clear();
-              this.#pendingRemoteCursors.clear();
-              this.#dispatchRemoteCursors();
-            }
+            if (!this.livePushBurstActive) this.#cursors.clearFastSaveTimers();
+            this.#cursors.clearRemoteCursors(true);
           }
           this.#scheduler?.rescheduleIdle();
           this.#renderStatusBar();
           this.#notifyStatusListeners();
         },
         onPresence: (remoteDeviceId, ciphertext) => {
-          void this.#handleIncomingPresence(remoteDeviceId, ciphertext);
+          void this.#cursors.handleIncoming(remoteDeviceId, ciphertext);
         },
         onPresenceGone: (remoteDeviceId) => {
-          const a = this.#remoteCursors.delete(remoteDeviceId);
-          const b = this.#pendingRemoteCursors.delete(remoteDeviceId);
-          if (a || b) this.#dispatchRemoteCursors();
+          this.#cursors.removeDevice(remoteDeviceId);
         },
       });
       this.#session = {
@@ -1159,7 +1139,7 @@ export default class CloudSyncPlugin extends Plugin {
         lastCheckpoint: initialCheckpoint,
         knownRemote: null,
       };
-      this.#startCursorCleanup();
+      this.#cursors.startCleanup();
       this.#scheduler = new ForegroundScheduler({
         available: () => this.#available(),
         liveConnected: () => this.#session?.wake.connected ?? false,
@@ -1186,7 +1166,7 @@ export default class CloudSyncPlugin extends Plugin {
     if (!session) return;
     this.#session = null;
     this.#progress = null;
-    this.#stopCursorPresence();
+    this.#cursors.stop();
     const scheduler = this.#scheduler;
     this.#scheduler = null;
     session.wake.stop();
@@ -1224,16 +1204,7 @@ export default class CloudSyncPlugin extends Plugin {
       }
       const issues = state.issueList.length;
       this.#updateStatus(issues ? `Synced with ${issues} local ${issues === 1 ? "issue" : "issues"}` : "Up to date");
-      if (this.#pendingRemoteCursors.size > 0) {
-        let promoted = false;
-        for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
-          const md = leaf.view;
-          if (!(md instanceof MarkdownView) || !md.file) continue;
-          const hash = this.#hashMarkdownView(md);
-          if (this.#promotePendingCursorsForPath(md.file.path, hash)) promoted = true;
-        }
-        if (promoted) this.#dispatchRemoteCursors();
-      }
+      this.#cursors.promoteAfterSync();
     } catch (error) {
       if (this.#session === session) this.#updateStatus(error instanceof IntegrityError ? "Authentication or integrity check failed" : "Sync paused. Review status.");
       throw error;
@@ -1307,22 +1278,7 @@ export default class CloudSyncPlugin extends Plugin {
     const session = this.#session;
     const profile = this.#profile;
     if (!session || !profile) return null;
-    try {
-      const [limits, { vaults }] = await Promise.all([
-        session.api.limits(),
-        session.primaryApi.listVaults(),
-      ]);
-      const match = vaults.find((v) => v.vaultId === profile.vaultId);
-      if (!match) return null;
-      return {
-        vaultId: match.vaultId,
-        revision: match.revision,
-        blobBytes: match.blobBytes,
-        quotaBytes: limits.maxVaultCiphertextBytes,
-      };
-    } catch {
-      return null;
-    }
+    return await getVaultStorageSummary(session.api, session.primaryApi, profile.vaultId);
   }
 
   // Owner credential & pairing helpers
@@ -1352,11 +1308,77 @@ export default class CloudSyncPlugin extends Plugin {
     const profile = this.#profile;
     if (!profile) throw new Error("Set up a device first");
     if (oneTimeOwnerCredential?.trim()) {
-      return new VaultApi(profile.origin, oneTimeOwnerCredential.trim(), defaultObsidianTransport);
+      return new VaultApi(profile.origin, oneTimeOwnerCredential.trim(), defaultObsidianTransport, undefined, profile.username);
     }
     if (!profile.ownerSecret) throw new Error("Save your owner credential in Owner access or paste it once below");
     const ownerCredential = await unwrapOwnerCredential(profile.origin, passphrase, profile.ownerSecret);
-    return new VaultApi(profile.origin, ownerCredential, defaultObsidianTransport);
+    return new VaultApi(profile.origin, ownerCredential, defaultObsidianTransport, undefined, profile.username);
+  }
+
+  async adminListUsers(passphrase: string, oneTimeOwnerCredential?: string): Promise<AdminUserSummary[]> {
+    const profile = this.#profile;
+    if (!profile) throw new Error("Set up a device first");
+    const cred = oneTimeOwnerCredential?.trim()
+      || (profile.ownerSecret ? await unwrapOwnerCredential(profile.origin, passphrase, profile.ownerSecret) : "");
+    if (!cred) throw new Error("Enter the server owner credential or unlock your saved owner credential");
+    const rootAdminApi = new VaultApi(profile.origin, cred, defaultObsidianTransport);
+    const { users } = await rootAdminApi.listUsers();
+    return users;
+  }
+
+  async adminCreateUserInvite(
+    passphrase: string,
+    quotaBytes: number,
+    expiresInHours = 72,
+    oneTimeOwnerCredential?: string,
+  ): Promise<AdminInviteResponse> {
+    const profile = this.#profile;
+    if (!profile) throw new Error("Set up a device first");
+    const cred = oneTimeOwnerCredential?.trim()
+      || (profile.ownerSecret ? await unwrapOwnerCredential(profile.origin, passphrase, profile.ownerSecret) : "");
+    if (!cred) throw new Error("Enter the server owner credential or unlock your saved owner credential");
+    const rootAdminApi = new VaultApi(profile.origin, cred, defaultObsidianTransport);
+    return rootAdminApi.createUserInvite({ quotaBytes, expiresInHours });
+  }
+
+  async adminUpdateUser(
+    passphrase: string,
+    username: string,
+    patch: AdminUpdateUserRequest,
+    oneTimeOwnerCredential?: string,
+  ): Promise<AdminUserSummary> {
+    const profile = this.#profile;
+    if (!profile) throw new Error("Set up a device first");
+    const cred = oneTimeOwnerCredential?.trim()
+      || (profile.ownerSecret ? await unwrapOwnerCredential(profile.origin, passphrase, profile.ownerSecret) : "");
+    if (!cred) throw new Error("Enter the server owner credential or unlock your saved owner credential");
+    const rootAdminApi = new VaultApi(profile.origin, cred, defaultObsidianTransport);
+    return rootAdminApi.updateUser(username, patch);
+  }
+
+  async adminClaimUsername(
+    passphrase: string,
+    rawUsername: string,
+    oneTimeOwnerCredential?: string,
+  ): Promise<AdminUserSummary> {
+    const profile = this.#profile;
+    if (!profile) throw new Error("Set up a device first");
+    const username = normalizeUsername(rawUsername);
+    if (!isUsername(username)) {
+      throw new Error("Enter a valid username (3-32 lowercase letters, digits, ., _, -)");
+    }
+    const cred = oneTimeOwnerCredential?.trim()
+      || (profile.ownerSecret ? await unwrapOwnerCredential(profile.origin, passphrase, profile.ownerSecret) : "");
+    if (!cred) throw new Error("Enter the server owner credential or unlock your saved owner credential");
+    const rootAdminApi = new VaultApi(profile.origin, cred, defaultObsidianTransport);
+    const claimed = await rootAdminApi.claimUsername(username);
+    if (!profile.username) {
+      const updated: DeviceProfile = { ...profile, username };
+      await this.saveData(updated);
+      this.#profile = updated;
+      this.#notifyStatusListeners();
+    }
+    return claimed;
   }
 
   async createPairingCode(passphrase: string, includeCurrentVault: boolean, oneTimeOwnerCredential?: string): Promise<{
@@ -1377,6 +1399,7 @@ export default class CloudSyncPlugin extends Plugin {
       invitation,
       recoveryKit,
       ...(includeCurrentVault ? { vaultId: profile.vaultId } : {}),
+      ...(profile.username ? { username: profile.username } : {}),
     });
     return { pairingCode, invitation, expiresAtMs, recoveryKit };
   }
@@ -1555,20 +1578,7 @@ export default class CloudSyncPlugin extends Plugin {
   async listActiveConflicts(): Promise<ConflictPair[]> {
     const session = this.#session;
     if (!session) return [];
-    const state = await session.journal.read();
-    const pairs: ConflictPair[] = [];
-    const seen = new Set<string>();
-    for (const issue of state.issueList) {
-      if (issue.kind !== "conflict" || issue.paths.length !== 2) continue;
-      const conflictCopy = issue.paths.find((p) => p.includes(" (CloudSync conflict "));
-      const original = issue.paths.find((p) => p !== conflictCopy);
-      if (!conflictCopy || !original || seen.has(conflictCopy)) continue;
-      if (await this.localFileExists(original) && await this.localFileExists(conflictCopy)) {
-        seen.add(conflictCopy);
-        pairs.push({ originalPath: original, conflictPath: conflictCopy });
-      }
-    }
-    return pairs;
+    return await listVaultConflicts(session.journal, (path) => this.localFileExists(path));
   }
 
   async resolveConflict(
@@ -1576,353 +1586,38 @@ export default class CloudSyncPlugin extends Plugin {
     conflictPath: string,
     resolution: "keep-current" | "use-conflict" | "combine",
   ): Promise<void> {
-    const session = this.#session;
-    if (!session) throw new Error("Unlock CloudSync first");
-    const originalFile = this.app.vault.getAbstractFileByPath(originalPath);
-    const conflictFile = this.app.vault.getAbstractFileByPath(conflictPath);
-    if (!(originalFile instanceof TFile) || !(conflictFile instanceof TFile)) {
-      throw new Error("One of the conflict files no longer exists locally");
-    }
-
-    if (resolution === "use-conflict") {
-      const bytes = await this.app.vault.readBinary(conflictFile);
-      await this.app.vault.modifyBinary(originalFile, bytes);
-    } else if (resolution === "combine") {
-      const currentText = await this.app.vault.read(originalFile);
-      const conflictText = await this.app.vault.read(conflictFile);
-      const outcome = merge3("", currentText, conflictText, { local: "Current", remote: "Conflict Copy" });
-      const combined = outcome.kind === "merged" ? outcome.text : outcome.markedText;
-      await this.app.vault.modify(originalFile, combined);
-    }
-
-    await this.app.vault.trash(conflictFile, false);
-    await this.dismissIssues();
-    await this.syncNow();
-
-    if (resolution === "combine") {
-      const leaf = this.app.workspace.getLeaf(false);
-      await leaf.openFile(originalFile);
-    }
+    if (!this.#session) throw new Error("Unlock CloudSync first");
+    await resolveVaultConflict(this.app, originalPath, conflictPath, resolution, async () => {
+      await this.dismissIssues();
+      await this.syncNow();
+    });
   }
 
   async openFilesSideBySide(leftPath: string, rightPath: string): Promise<void> {
-    const leftFile = this.app.vault.getAbstractFileByPath(leftPath);
-    const rightFile = this.app.vault.getAbstractFileByPath(rightPath);
-    if (leftFile instanceof TFile) {
-      await this.app.workspace.getLeaf(false).openFile(leftFile);
-    }
-    if (rightFile instanceof TFile) {
-      await this.app.workspace.getLeaf("split").openFile(rightFile);
-    }
+    await openFilesSideBySide(this.app, leftPath, rightPath);
   }
 
   async getHealthReport(): Promise<VaultHealthReport | null> {
     const session = this.#session;
     if (!session) return null;
-    const [state, missing, conflicts, storage, localFiles] = await Promise.all([
-      session.journal.read(),
-      this.missingLocalFiles(),
-      this.listActiveConflicts(),
-      this.getStorageSummary(),
-      session.vaultAdapter.list(),
-    ]);
-    let syncedCount = 0;
-    let deletedCount = 0;
-    let filteredCount = 0;
-    let heldCount = 0;
-    for (const head of Object.values(state.heads)) {
-      if (head.digest === null) deletedCount++;
-      else if (head.digest === "filtered") filteredCount++;
-      else if (head.held) heldCount++;
-      else syncedCount++;
-    }
-    return {
-      localFileCount: localFiles.length,
-      syncedCount,
-      deletedCount,
-      filteredCount,
-      heldCount,
-      missingCount: missing.length,
-      conflictCount: conflicts.length,
-      checkpointRevision: state.checkpoint?.revision ?? null,
-      remoteRevision: storage?.revision ?? null,
-      blobBytes: storage?.blobBytes ?? null,
-      quotaBytes: storage?.quotaBytes ?? null,
+    return await buildVaultHealthReport({
+      journal: session.journal,
+      engine: session.engine,
+      vaultAdapter: session.vaultAdapter,
+      localExists: (path) => this.localFileExists(path),
+      storagePromise: this.getStorageSummary(),
       liveConnected: this.liveConnected,
       activePeers: this.activePeerCount,
       syncPace: this.syncPace,
       effectivePace: this.effectivePace,
       autoMergeEnabled: this.autoMergeEnabled,
       liveCursorsEnabled: this.liveCursorsEnabled,
-    };
+    });
   }
 
   async forceFullRescan(): Promise<void> {
     if (!this.#session) throw new Error("Unlock CloudSync first");
     this.#session.engine.clearStatCache();
     await this.syncNow();
-  }
-
-  #startCursorCleanup(): void {
-    if (this.#cursorCleanupTimer !== undefined) clearInterval(this.#cursorCleanupTimer);
-    this.#cursorCleanupTimer = setInterval(() => {
-      const now = Date.now();
-      const staleCutoff = now - 20_000;
-      const pendingFallbackCutoff = now - 4_000;
-      let changed = false;
-      for (const [id, cursor] of this.#remoteCursors) {
-        if (cursor.updatedAt < staleCutoff) {
-          this.#remoteCursors.delete(id);
-          changed = true;
-        }
-      }
-      for (const [id, pending] of this.#pendingRemoteCursors) {
-        if (pending.updatedAt < staleCutoff) {
-          this.#pendingRemoteCursors.delete(id);
-        } else if (pending.updatedAt < pendingFallbackCutoff) {
-          // If sync is paused or diverged for >4s, fall back to showing latest cursor position
-          this.#pendingRemoteCursors.delete(id);
-          this.#remoteCursors.set(id, pending);
-          changed = true;
-        }
-      }
-      if (changed) this.#dispatchRemoteCursors();
-    }, 2_000);
-  }
-
-  #stopCursorPresence(): void {
-    if (this.#cursorThrottleTimer !== undefined) {
-      clearTimeout(this.#cursorThrottleTimer);
-      this.#cursorThrottleTimer = undefined;
-    }
-    if (this.#cursorCleanupTimer !== undefined) {
-      clearInterval(this.#cursorCleanupTimer);
-      this.#cursorCleanupTimer = undefined;
-    }
-    this.#clearFastSaveTimers();
-    this.#pendingCursor = null;
-    this.#remoteCursors.clear();
-    this.#pendingRemoteCursors.clear();
-    this.#dispatchRemoteCursors();
-  }
-
-  #clearFastSaveTimers(): void {
-    if (this.#fastSaveTimer !== undefined) {
-      clearTimeout(this.#fastSaveTimer);
-      this.#fastSaveTimer = undefined;
-    }
-    if (this.#fastSaveMaxTimer !== undefined) {
-      clearTimeout(this.#fastSaveMaxTimer);
-      this.#fastSaveMaxTimer = undefined;
-    }
-  }
-
-  #scheduleFastSave(view: MarkdownView): void {
-    const flush = () => {
-      this.#clearFastSaveTimers();
-      if (!this.#session || !this.liveConnected || !view.file) return;
-      if (this.#session.vaultAdapter.isMutating(view.file.path)) return;
-      void view.save().catch(() => {});
-    };
-    if (this.#fastSaveTimer !== undefined) clearTimeout(this.#fastSaveTimer);
-    this.#fastSaveTimer = setTimeout(flush, 300);
-    if (this.#fastSaveMaxTimer === undefined) {
-      this.#fastSaveMaxTimer = setTimeout(flush, 700);
-    }
-  }
-
-  #promotePendingCursorsForPath(path: string, localHash: string): boolean {
-    let promoted = false;
-    for (const [id, pending] of this.#pendingRemoteCursors) {
-      if (pending.path === path && (!pending.docHash || pending.docHash === localHash)) {
-        this.#pendingRemoteCursors.delete(id);
-        this.#remoteCursors.set(id, pending);
-        promoted = true;
-      }
-    }
-    return promoted;
-  }
-
-  #hashEditorDoc(view: EditorView): string {
-    const doc = view.state.doc;
-    const cached = this.#docHashCache.get(doc);
-    if (cached !== undefined) return cached;
-    const hash = quickDocHashDoc(doc);
-    this.#docHashCache.set(doc, hash);
-    return hash;
-  }
-
-  #hashMarkdownView(view: MarkdownView): string {
-    const cm = (view.editor as unknown as { cm?: EditorView }).cm;
-    return cm ? this.#hashEditorDoc(cm) : quickDocHash(view.editor.getValue());
-  }
-
-  #localDocHashForPath(path: string): string | null {
-    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
-      const view = leaf.view;
-      if (!(view instanceof MarkdownView) || view.file?.path !== path) continue;
-      return this.#hashMarkdownView(view);
-    }
-    return null;
-  }
-
-  #onEditorUpdate(view: EditorView, pos: LocalCursorPosition, docChanged: boolean): void {
-    if (!this.#session) return;
-
-    // 1. If this editor's text just updated (e.g. from incoming sync), immediately promote any matching held remote cursors!
-    if (docChanged && this.#pendingRemoteCursors.size > 0) {
-      for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
-        const md = leaf.view;
-        if (!(md instanceof MarkdownView) || !md.file) continue;
-        const cm = (md.editor as unknown as { cm?: EditorView }).cm;
-        if (cm !== view) continue;
-        const hash = this.#hashEditorDoc(view);
-        if (this.#promotePendingCursorsForPath(md.file.path, hash)) {
-          queueMicrotask(() => this.#dispatchRemoteCursors());
-        }
-        break;
-      }
-    }
-
-    if (!this.liveConnected) return;
-    const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (!activeView?.file) return;
-    const activeCm = (activeView.editor as unknown as { cm?: EditorView }).cm;
-    if (activeCm !== view) return;
-
-    // 2. When another device is active (or user forced Always live), flush Obsidian's 2s auto-save buffer fast so text syncs in lockstep!
-    if (docChanged && this.livePushBurstActive && !this.#session.vaultAdapter.isMutating(activeView.file.path)) {
-      this.#scheduleFastSave(activeView);
-    }
-
-    if (!this.shouldSendLiveCursors) return;
-    const docHash = this.#hashEditorDoc(view);
-    this.#scheduleCursorSend(activeView.file.path, pos, docHash);
-  }
-
-  #broadcastCurrentCursor(): void {
-    if (!this.#session || !this.shouldSendLiveCursors) return;
-    const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (!activeView?.file) {
-      this.#scheduleCursorSend(null, { line: 0, ch: 0, endLine: 0, endCh: 0 });
-      return;
-    }
-    const cursor = activeView.editor.getCursor("head");
-    const anchor = activeView.editor.getCursor("anchor");
-    const docHash = this.#hashMarkdownView(activeView);
-    this.#scheduleCursorSend(activeView.file.path, {
-      line: cursor.line,
-      ch: cursor.ch,
-      endLine: anchor.line,
-      endCh: anchor.ch,
-    }, docHash);
-  }
-
-  #onActiveLeafChange(): void {
-    const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-    const nextPath = activeView?.file?.path ?? null;
-    if (this.#lastActivePath !== null && this.#lastActivePath !== nextPath) {
-      this.#scheduler?.flushLocal();
-    }
-    this.#lastActivePath = nextPath;
-    if (activeView?.file) {
-      const hash = this.#hashMarkdownView(activeView);
-      this.#promotePendingCursorsForPath(activeView.file.path, hash);
-    }
-    this.#dispatchRemoteCursors();
-    this.#broadcastCurrentCursor();
-  }
-
-  #scheduleCursorSend(path: string | null, pos: LocalCursorPosition, docHash?: string): void {
-    this.#pendingCursor = { path, pos, ...(docHash ? { docHash } : {}) };
-    const elapsed = Date.now() - this.#lastCursorSentAt;
-    const delay = elapsed >= 150 ? 0 : 150 - elapsed;
-    if (this.#cursorThrottleTimer !== undefined) return;
-    this.#cursorThrottleTimer = setTimeout(() => {
-      this.#cursorThrottleTimer = undefined;
-      const pending = this.#pendingCursor;
-      this.#pendingCursor = null;
-      if (!pending || !this.#profile) return;
-      this.#lastCursorSentAt = Date.now();
-      void this.#sendPresenceNow({
-        path: pending.path,
-        line: pending.pos.line,
-        ch: pending.pos.ch,
-        endLine: pending.pos.endLine,
-        endCh: pending.pos.endCh,
-        deviceName: this.#profile.deviceName ?? defaultDeviceName(),
-        ts: this.#lastCursorSentAt,
-        ...(pending.docHash ? { docHash: pending.docHash } : {}),
-      });
-    }, delay);
-  }
-
-  async #sendPresenceNow(payload: PresencePayload): Promise<void> {
-    const session = this.#session;
-    const profile = this.#profile;
-    if (!session || !profile || !session.wake.connected) return;
-    try {
-      const ciphertext = await sealPresence(session.presenceKey, profile.vaultId, profile.deviceId, payload);
-      session.wake.sendPresence(ciphertext);
-    } catch {
-      // Presence is best-effort ephemeral telemetry
-    }
-  }
-
-  async #handleIncomingPresence(remoteDeviceId: string, ciphertext: string): Promise<void> {
-    const session = this.#session;
-    const profile = this.#profile;
-    if (!session || !profile || !this.liveCursorsEnabled) return;
-    if (remoteDeviceId === profile.deviceId) return;
-    const payload = await openPresence(session.presenceKey, profile.vaultId, remoteDeviceId, ciphertext);
-    if (!payload) return;
-    if (payload.path === null) {
-      const a = this.#remoteCursors.delete(remoteDeviceId);
-      const b = this.#pendingRemoteCursors.delete(remoteDeviceId);
-      if (a || b) this.#dispatchRemoteCursors();
-      return;
-    }
-    const cursor: RemoteCursor = {
-      deviceId: remoteDeviceId,
-      deviceName: payload.deviceName || `Device ${remoteDeviceId.slice(0, 6)}`,
-      color: colorForDevice(remoteDeviceId),
-      path: payload.path,
-      line: payload.line,
-      ch: payload.ch,
-      ...(payload.endLine !== undefined ? { endLine: payload.endLine } : {}),
-      ...(payload.endCh !== undefined ? { endCh: payload.endCh } : {}),
-      ...(payload.docHash ? { docHash: payload.docHash } : {}),
-      updatedAt: Date.now(),
-    };
-
-    const localHash = this.#localDocHashForPath(payload.path);
-    if (payload.docHash && localHash !== null && payload.docHash !== localHash) {
-      // Peer edited text that has not landed here yet; hold cursor until matching text arrives!
-      this.#pendingRemoteCursors.set(remoteDeviceId, cursor);
-      return;
-    }
-
-    this.#pendingRemoteCursors.delete(remoteDeviceId);
-    this.#remoteCursors.set(remoteDeviceId, cursor);
-    this.#dispatchRemoteCursors();
-  }
-
-  #dispatchRemoteCursors(): void {
-    const enabled = this.liveCursorsEnabled && this.#session !== null;
-    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
-      const view = leaf.view;
-      if (!(view instanceof MarkdownView) || !view.file) continue;
-      const cm = (view.editor as unknown as { cm?: EditorView }).cm;
-      if (!cm) continue;
-      const filePath = view.file.path;
-      const matching = enabled
-        ? [...this.#remoteCursors.values()].filter((c) => c.path === filePath)
-        : [];
-      try {
-        cm.dispatch({ effects: setRemoteCursorsEffect.of(matching) });
-      } catch {
-        // Ignore if editor is detaching
-      }
-    }
   }
 }
