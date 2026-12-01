@@ -1,11 +1,13 @@
 import { errorStatus, protocolDefaults } from "./v1.ts";
 import type {
-  AuthCredentialRequest, AuthLoginRequest, AuthLoginResponse, AuthParamsResponse,
-  AuthPasswordRequest, AuthRecoverRequest, AuthRecoveryKeyRequest, AuthRecoveryKeyResponse,
+  AdminClaimUsernameRequest, AdminInviteRequest, AdminInviteResponse, AdminUpdateUserRequest,
+  AdminUserSummary, AdminUsersResponse, AuthCredentialRequest, AuthLoginRequest, AuthLoginResponse,
+  AuthParamsResponse, AuthPasswordRequest, AuthRecoverRequest, AuthRecoveryKeyRequest, AuthRecoveryKeyResponse,
   AuthSetupRequest, AuthTotpBeginResponse, AuthTotpConfirmRequest, AuthTotpDisableRequest,
   BlobReference, ChangePage, ChangeQuery, CommitRequest, CommitResponse, ConfirmKeyRequest, CreateVaultRequest, DevicesResponse,
   ErrorCode, ErrorResponse, InvitationResponse, PageQuery, RedeemRequest, RedeemResponse,
-  SnapshotPage, UpdateVaultRequest, VaultLimits, VaultSummary, VaultsResponse, VersionDescriptor, VersionsPage,
+  SnapshotPage, UpdateVaultRequest, UserSignupRequest, UserSignupResponse, VaultLimits, VaultSummary, VaultsResponse,
+  VersionDescriptor, VersionsPage,
 } from "./v1.ts";
 
 export class ProtocolError extends Error {
@@ -498,4 +500,130 @@ export function parseAuthCredentialRequest(value: unknown): AuthCredentialReques
   if (!isSecret(authSecret)) return invalid();
   if (totpCode !== undefined && !isTotpCode(totpCode)) return invalid();
   return { authSecret, ...(totpCode === undefined ? {} : { totpCode: totpCode.trim() }) };
+}
+
+const reservedUsernames = new Set([
+  "admin", "root", "system", "vault", "vaults", "auth", "users", "user", "u", "enrollment", "devices", "readyz", "metrics",
+]);
+const minUserQuotaBytes = 1024 * 1024;
+const maxUserQuotaBytes = 1024 * 1024 ** 3;
+export const defaultUserQuotaBytes = 1024 * 1024 * 1024;
+export const defaultUserInviteHours = 72;
+
+export function normalizeUsername(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+export function isUsername(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (value !== normalizeUsername(value)) return false;
+  return /^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$/.test(value) && !reservedUsernames.has(value);
+}
+
+function isQuotaBytes(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minUserQuotaBytes && value <= maxUserQuotaBytes;
+}
+
+export function parseAdminInviteRequest(value: unknown): AdminInviteRequest {
+  const fields = object(value);
+  exactFields(fields, ["quotaBytes", "expiresInHours"]);
+  const { quotaBytes, expiresInHours } = fields;
+  if (quotaBytes !== undefined && !isQuotaBytes(quotaBytes)) return invalid();
+  if (expiresInHours !== undefined && (!integer(expiresInHours, 1) || expiresInHours > 720)) return invalid();
+  return {
+    ...(quotaBytes === undefined ? {} : { quotaBytes }),
+    ...(expiresInHours === undefined ? {} : { expiresInHours }),
+  };
+}
+
+export function parseAdminInviteResponse(value: unknown): AdminInviteResponse {
+  const fields = object(value);
+  exactFields(fields, ["inviteCode", "quotaBytes", "expiresAtMs"]);
+  const { inviteCode, quotaBytes, expiresAtMs } = fields;
+  if (!isSecret(inviteCode) || !isQuotaBytes(quotaBytes) || !integer(expiresAtMs)) return invalid();
+  return { inviteCode, quotaBytes, expiresAtMs };
+}
+
+export function parseAdminUserSummary(value: unknown): AdminUserSummary {
+  const fields = object(value);
+  exactFields(fields, ["userId", "username", "isPrimary", "quotaBytes", "usedBytes", "vaultCount", "createdAtMs", "disabledAtMs"]);
+  const { userId, username, isPrimary, quotaBytes, usedBytes, vaultCount, createdAtMs, disabledAtMs } = fields;
+  if (!isId(userId) || !isUsername(username) || typeof isPrimary !== "boolean" || !isQuotaBytes(quotaBytes) ||
+      !integer(usedBytes) || !integer(vaultCount) || !integer(createdAtMs) || (disabledAtMs !== null && !integer(disabledAtMs))) {
+    return invalid();
+  }
+  return { userId, username, isPrimary, quotaBytes, usedBytes, vaultCount, createdAtMs, disabledAtMs };
+}
+
+export function parseAdminUsersResponse(value: unknown): AdminUsersResponse {
+  const fields = object(value);
+  exactFields(fields, ["users"]);
+  if (!Array.isArray(fields.users)) return invalid();
+  return { users: Array.from(fields.users, parseAdminUserSummary) };
+}
+
+export function parseAdminUpdateUserRequest(value: unknown): AdminUpdateUserRequest {
+  const fields = object(value);
+  exactFields(fields, ["quotaBytes", "disabled"]);
+  const { quotaBytes, disabled } = fields;
+  if (quotaBytes === undefined && disabled === undefined) return invalid();
+  if (quotaBytes !== undefined && !isQuotaBytes(quotaBytes)) return invalid();
+  if (disabled !== undefined && typeof disabled !== "boolean") return invalid();
+  return {
+    ...(quotaBytes === undefined ? {} : { quotaBytes }),
+    ...(disabled === undefined ? {} : { disabled }),
+  };
+}
+
+export function parseAdminClaimUsernameRequest(value: unknown): AdminClaimUsernameRequest {
+  const fields = object(value);
+  exactFields(fields, ["username"]);
+  if (typeof fields.username !== "string") return invalid();
+  const normalized = normalizeUsername(fields.username);
+  if (!isUsername(normalized)) return invalid();
+  return { username: normalized };
+}
+
+export function parseUserSignupRequest(value: unknown): UserSignupRequest {
+  const fields = object(value);
+  exactFields(fields, [
+    "inviteCode", "username", "vaultId", "keyProof", "authSalt", "authSecret", "wrappedMasterKey",
+    "recoverySalt", "recoveryAuthSecret", "recoveryWrappedKey", "deviceName",
+  ]);
+  const {
+    inviteCode, username, vaultId, keyProof, authSalt, authSecret, wrappedMasterKey,
+    recoverySalt, recoveryAuthSecret, recoveryWrappedKey, deviceName,
+  } = fields;
+  if (typeof username !== "string") return invalid();
+  const normalized = normalizeUsername(username);
+  if (!isSecret(inviteCode) || !isUsername(normalized) || !isId(vaultId) || !base64url(keyProof) || keyProof.length !== 43 ||
+      !isSalt(authSalt) || !isSecret(authSecret) || !isWrappedBlob(wrappedMasterKey) ||
+      !isSalt(recoverySalt) || !isSecret(recoveryAuthSecret) || !isWrappedBlob(recoveryWrappedKey)) {
+    return invalid();
+  }
+  if (deviceName !== undefined && !isDeviceName(deviceName)) return invalid();
+  return {
+    inviteCode: inviteCode.trim(),
+    username: normalized,
+    vaultId,
+    keyProof,
+    authSalt,
+    authSecret,
+    wrappedMasterKey,
+    recoverySalt,
+    recoveryAuthSecret,
+    recoveryWrappedKey,
+    ...(deviceName === undefined ? {} : { deviceName: deviceName.trim() }),
+  };
+}
+
+export function parseUserSignupResponse(value: unknown): UserSignupResponse {
+  const fields = object(value);
+  exactFields(fields, ["userId", "username", "quotaBytes", "vaultId", "generation", "deviceId", "deviceCredential"]);
+  const { userId, username, quotaBytes, vaultId, generation, deviceId, deviceCredential } = fields;
+  if (!isId(userId) || !isUsername(username) || !isQuotaBytes(quotaBytes) ||
+      !isId(vaultId) || !isId(generation) || !isId(deviceId) || !isSecret(deviceCredential)) {
+    return invalid();
+  }
+  return { userId, username, quotaBytes, vaultId, generation, deviceId, deviceCredential };
 }

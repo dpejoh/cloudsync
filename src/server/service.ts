@@ -1,11 +1,16 @@
 import { endpoints, errorStatus, protocolDefaults } from "../protocol/v1.ts";
-import type { ErrorCode, ErrorResponse, VaultSummary } from "../protocol/v1.ts";
+import type {
+  AdminInviteResponse, AdminUpdateUserRequest, AdminUserSummary, AuthParamsResponse,
+  ErrorCode, ErrorResponse, UserSignupRequest, UserSignupResponse, VaultSummary,
+} from "../protocol/v1.ts";
 import { formatOtpAuthUri, generateTotpSecret, verifyTotpCode } from "../protocol/totp.ts";
 import {
-  ProtocolError, canonicalCommit, isId, isSecret, parseAuthCredentialRequest, parseAuthLoginRequest,
-  parseAuthPasswordRequest, parseAuthRecoverRequest, parseAuthRecoveryKeyRequest, parseAuthSetupRequest,
-  parseAuthTotpConfirmRequest, parseAuthTotpDisableRequest, parseCommitRequest, parseConfirmKeyRequest,
-  parseCreateVaultRequest, parsePageQuery, parseRedeemRequest, parseUpdateVaultRequest,
+  ProtocolError, canonicalCommit, defaultUserInviteHours, defaultUserQuotaBytes, isId, isSecret, isUsername,
+  normalizeUsername, parseAdminClaimUsernameRequest, parseAdminInviteRequest, parseAdminUpdateUserRequest,
+  parseAuthCredentialRequest, parseAuthLoginRequest, parseAuthPasswordRequest, parseAuthRecoverRequest,
+  parseAuthRecoveryKeyRequest, parseAuthSetupRequest, parseAuthTotpConfirmRequest, parseAuthTotpDisableRequest,
+  parseCommitRequest, parseConfirmKeyRequest, parseCreateVaultRequest, parsePageQuery, parseRedeemRequest,
+  parseUpdateVaultRequest, parseUserSignupRequest,
 } from "../protocol/validation.ts";
 import { digest, newSecret } from "./crypto.ts";
 import type { AccountRecord, Authority, BlobStore, VaultStore } from "./stores.ts";
@@ -92,6 +97,19 @@ async function readJson(request: Request, limit: number): Promise<unknown> {
   }
 }
 
+export async function fakeAuthParams(secretSeed: string, username: string): Promise<AuthParamsResponse> {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`fake-auth:${secretSeed}:${username}`)));
+  const hex = (start: number, end: number) => Array.from(bytes.subarray(start, end), (b) => b.toString(16).padStart(2, "0")).join("");
+  // Build deterministic v4-shaped UUID matching isId()
+  const v4Byte = ((bytes[6]! & 0x0f) | 0x40).toString(16).padStart(2, "0");
+  const varByte = ((bytes[8]! & 0x3f) | 0x80).toString(16).padStart(2, "0");
+  const vaultId = `${hex(0, 4)}-${hex(4, 6)}-${v4Byte}${hex(7, 8)}-${varByte}${hex(9, 10)}-${hex(10, 16)}`;
+  const b64u = (slice: Uint8Array) => btoa(String.fromCharCode(...slice)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const authSalt = b64u(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`fake-salt-1:${secretSeed}:${username}`))).subarray(0, 16));
+  const recoverySalt = b64u(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`fake-salt-2:${secretSeed}:${username}`))).subarray(0, 16));
+  return { configured: true, vaultId, totpRequired: false, authSalt, recoverySalt };
+}
+
 export interface CommitNotification {
   deviceId: string;
   revision: number;
@@ -104,6 +122,14 @@ export interface VaultRegistryHooks {
   updateVaultName(vaultId: string, encryptedName: string): Promise<VaultSummary>;
 }
 
+export interface AdminUserHooks {
+  listUsers(): Promise<AdminUserSummary[]>;
+  issueUserInvite(quotaBytes: number, expiresAtMs: number, now: number): Promise<AdminInviteResponse>;
+  updateUser(username: string, patch: AdminUpdateUserRequest, now: number): Promise<AdminUserSummary>;
+  claimPrimaryUsername(username: string, now: number): Promise<AdminUserSummary>;
+  signupUser(request: UserSignupRequest, now: number): Promise<UserSignupResponse>;
+}
+
 export interface ServiceOptions {
   vault: VaultStore;
   blobs: BlobStore;
@@ -113,6 +139,7 @@ export interface ServiceOptions {
   onCommit?: (event: CommitNotification) => void;
   onRevoke?: (deviceId: string) => void;
   registry?: VaultRegistryHooks;
+  users?: AdminUserHooks;
   authenticateExternal?: (verifier: string) => Promise<Authority | null>;
 }
 
@@ -125,6 +152,7 @@ export class ProtocolService {
   readonly #onCommit: ((event: CommitNotification) => void) | undefined;
   readonly #onRevoke: ((deviceId: string) => void) | undefined;
   readonly #registry: VaultRegistryHooks | undefined;
+  readonly #users: AdminUserHooks | undefined;
   readonly #authenticateExternal: ((verifier: string) => Promise<Authority | null>) | undefined;
   readonly #uploads = new Map<string, number>();
   #collection: Promise<void> | undefined;
@@ -138,6 +166,7 @@ export class ProtocolService {
     this.#onCommit = options.onCommit;
     this.#onRevoke = options.onRevoke;
     this.#registry = options.registry;
+    this.#users = options.users;
     this.#authenticateExternal = options.authenticateExternal;
   }
 
@@ -159,6 +188,7 @@ export class ProtocolService {
   async authenticateWakeDevice(credential: unknown): Promise<{ deviceId: string; revision: number; generation: string } | null> {
     if (!isSecret(credential)) return null;
     try {
+      if (await this.#vault.isTenantDisabled?.()) return null;
       const authority = await this.#resolveAuthority(await digest(credential));
       if (!authority || authority.kind !== "device" || !authority.keyConfirmed) return null;
       if (this.#vault.headRevision) {
@@ -196,6 +226,7 @@ export class ProtocolService {
         return empty();
       }
       if (pathname === endpoints.redeem && method === "POST") {
+        if (await this.#vault.isTenantDisabled?.()) throw new ProtocolError("forbidden");
         const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
         if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
         if (url.search !== "") throw new ProtocolError("invalid_input");
@@ -206,6 +237,15 @@ export class ProtocolService {
         return json({ ...identity, deviceId, deviceCredential });
       }
 
+      if (pathname === endpoints.userSignup && method === "POST") {
+        if (!this.#users) throw new ProtocolError("not_found");
+        if (url.search !== "") throw new ProtocolError("invalid_input");
+        const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
+        if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+        const signup = parseUserSignupRequest(await readJson(request, authBodyLimit));
+        return json(await this.#users.signupUser(signup, now), 201);
+      }
+
       if (pathname.startsWith("/v1/auth/")) {
         return await this.#handleAuth(request, url, clientAddress, now);
       }
@@ -214,6 +254,45 @@ export class ProtocolService {
       const bucket = authority.kind === "owner" ? "owner" : `device:${authority.deviceId}`;
       const retry = await this.#vault.recordRequest(bucket, now, this.#requestsPerMinute);
       if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+
+      if (pathname.startsWith("/v1/admin/")) {
+        if (authority.kind !== "owner") throw new ProtocolError("forbidden");
+        if (!this.#users) throw new ProtocolError("not_found");
+        if (url.search !== "") throw new ProtocolError("invalid_input");
+        if (pathname === endpoints.adminInvites && method === "POST") {
+          const raw = await readBody(request, authBodyLimit);
+          const parsed = raw.byteLength === 0
+            ? {}
+            : (() => {
+                requireMediaType(request, "application/json");
+                try { return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(raw)) as unknown; }
+                catch { throw new ProtocolError("invalid_input"); }
+              })();
+          const req = parseAdminInviteRequest(parsed);
+          const quotaBytes = req.quotaBytes ?? defaultUserQuotaBytes;
+          const expiresAtMs = now + (req.expiresInHours ?? defaultUserInviteHours) * 3_600_000;
+          return json(await this.#users.issueUserInvite(quotaBytes, expiresAtMs, now), 201);
+        }
+        if (pathname === endpoints.adminUsers && method === "GET") {
+          return json({ users: await this.#users.listUsers() });
+        }
+        if (pathname === endpoints.adminClaimUsername && method === "POST") {
+          const req = parseAdminClaimUsernameRequest(await readJson(request, authBodyLimit));
+          return json(await this.#users.claimPrimaryUsername(req.username, now));
+        }
+        const adminUsername = pathname.match(/^\/v1\/admin\/users\/([^/]+)$/)?.[1];
+        if (adminUsername !== undefined && method === "PATCH") {
+          const decoded = normalizeUsername(decodeURIComponent(adminUsername));
+          if (!isUsername(decoded)) throw new ProtocolError("invalid_input");
+          const patch = parseAdminUpdateUserRequest(await readJson(request, authBodyLimit));
+          return json(await this.#users.updateUser(decoded, patch, now));
+        }
+        throw new ProtocolError("not_found");
+      }
+
+      if (authority.kind !== "owner" && await this.#vault.isTenantDisabled?.()) {
+        throw new ProtocolError("forbidden");
+      }
 
       if (pathname === endpoints.vaults) {
         if (url.search !== "") throw new ProtocolError("invalid_input");
@@ -315,6 +394,18 @@ export class ProtocolService {
         }
         if (method === "GET") {
           const object = await this.#vault.readBlob(blobId, now);
+          if (this.#blobs.readStream) {
+            const stream = await this.#blobs.readStream(object.objectKey, object.ciphertextBytes);
+            if (stream !== null) {
+              return new Response(stream, {
+                headers: {
+                  "content-type": "application/octet-stream",
+                  "content-length": String(object.ciphertextBytes),
+                  "cache-control": "no-store",
+                },
+              });
+            }
+          }
           const bytes = await this.#blobs.read(object.objectKey);
           if (bytes.byteLength !== object.ciphertextBytes || await digest(bytes) !== object.digest) {
             throw new ProtocolError("unavailable");
@@ -341,6 +432,7 @@ export class ProtocolService {
     const { pathname } = url;
     const method = request.method;
     if (url.search !== "") throw new ProtocolError("invalid_input");
+    if (await this.#vault.isTenantDisabled?.()) throw new ProtocolError("forbidden");
     if (!this.#vault.getAccount || !this.#vault.saveAccount || !this.#vault.enrollDirectDevice || !this.#vault.vaultSummary) {
       throw new ProtocolError("not_found");
     }

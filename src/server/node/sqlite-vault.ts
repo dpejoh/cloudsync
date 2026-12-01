@@ -7,7 +7,7 @@ import type {
 } from "../../protocol/v1.ts";
 import { ProtocolError, parseCommitResponse, parseLimits, parseVersionDescriptor } from "../../protocol/validation.ts";
 import { newSecret } from "../crypto.ts";
-import type { AccountRecord, Authority, BlobObject, StagedBlob, VaultIdentity, VaultStore } from "../stores.ts";
+import type { AccountRecord, Authority, BlobObject, StagedBlob, UserRecord, VaultIdentity, VaultStore } from "../stores.ts";
 import { schema } from "./sqlite-schema.ts";
 
 interface VaultState extends VaultIdentity {
@@ -37,7 +37,7 @@ type CursorState = (
 const blobColumns = "id, object_key AS objectKey, size AS ciphertextBytes, digest, state, lease_until AS leaseUntil";
 const minute = 60_000;
 const defaultQuota = 10 * 1024 ** 3;
-const schemaVersion = 5;
+const schemaVersion = 6;
 
 function fromDatabase<T>(value: string, parse: (value: unknown) => T): T {
   try {
@@ -57,14 +57,18 @@ function useLimit(query: PageQuery, fallback: number, fixed: number | null = nul
 }
 
 export class SqliteVaultStore implements VaultStore {
-  readonly limits: VaultLimits;
+  #limits: VaultLimits;
   readonly #db: DatabaseSync;
   readonly #statements = new Map<string, StatementSync>();
   readonly #requests = new Map<string, { resetsAt: number; count: number }>();
 
+  get limits(): VaultLimits {
+    return this.#limits;
+  }
+
   constructor(path: string, limits: Partial<VaultLimits> = {}) {
     const defaults = protocolDefaults;
-    this.limits = Object.freeze(parseLimits({
+    this.#limits = Object.freeze(parseLimits({
       maxPlaintextFileBytes: defaults.maxPlaintextFileBytes,
       maxCiphertextChunkBytes: defaults.maxCiphertextChunkBytes,
       maxPageSize: defaults.maxPageSize,
@@ -78,13 +82,16 @@ export class SqliteVaultStore implements VaultStore {
     }));
     this.#db = new DatabaseSync(path, { timeout: 5_000, enableForeignKeyConstraints: true });
     try {
-      this.#db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA trusted_schema = OFF;");
+      this.#db.exec(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; " +
+        "PRAGMA cache_size = -16000; PRAGMA mmap_size = 67108864; PRAGMA trusted_schema = OFF;",
+      );
       this.#transaction(() => {
         const version = this.#get<{ user_version: number }>("PRAGMA user_version")?.user_version;
         if (version === 0) {
           this.#db.exec(schema);
           this.#db.exec(`PRAGMA user_version = ${schemaVersion}`);
-        } else if (version === 4 || version === 3 || version === 2 || (version === 1 && !this.#get("SELECT 1 FROM vault WHERE revision > 0"))) {
+        } else if (version === 5 || version === 4 || version === 3 || version === 2 || (version === 1 && !this.#get("SELECT 1 FROM vault WHERE revision > 0"))) {
           if (version === 1) {
             this.#db.exec("ALTER TABLE vault ADD COLUMN key_proof_verifier TEXT;");
             this.#db.exec("ALTER TABLE devices ADD COLUMN key_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (key_confirmed IN (0, 1));");
@@ -120,9 +127,34 @@ export class SqliteVaultStore implements VaultStore {
               ) STRICT;
             `);
           }
+          if (version <= 5) {
+            this.#db.exec(`
+              ALTER TABLE vault ADD COLUMN quota_bytes INTEGER;
+              ALTER TABLE vault ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1));
+              CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+                quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
+                created_at INTEGER NOT NULL,
+                disabled_at INTEGER
+              ) STRICT;
+              CREATE TABLE IF NOT EXISTS user_invites (
+                verifier TEXT PRIMARY KEY,
+                quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
+                expires_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+              ) STRICT;
+              CREATE INDEX IF NOT EXISTS user_invites_expiry ON user_invites(expires_at);
+            `);
+          }
           this.#db.exec(`PRAGMA user_version = ${schemaVersion}`);
         } else if (version !== schemaVersion) {
           throw new Error("Unsupported vault database schema");
+        }
+        const stored = this.#get<{ quotaBytes: number | null }>("SELECT quota_bytes AS quotaBytes FROM vault WHERE singleton = 1");
+        if (stored?.quotaBytes !== null && stored?.quotaBytes !== undefined && limits.maxVaultCiphertextBytes === undefined) {
+          this.#limits = Object.freeze({ ...this.#limits, maxVaultCiphertextBytes: stored.quotaBytes });
         }
       });
     } catch (error) {
@@ -214,14 +246,108 @@ export class SqliteVaultStore implements VaultStore {
     });
   }
 
+  ownerVerifier(): string {
+    const row = this.#get<{ verifier: string }>("SELECT owner_verifier AS verifier FROM vault WHERE singleton = 1");
+    if (!row) throw new Error("Vault owner has not been provisioned");
+    return row.verifier;
+  }
+
+  setQuotaBytes(quotaBytes: number): void {
+    this.#transaction(() => {
+      this.#run("UPDATE vault SET quota_bytes = ? WHERE singleton = 1", quotaBytes);
+      this.#limits = Object.freeze({ ...this.#limits, maxVaultCiphertextBytes: quotaBytes });
+    });
+  }
+
+  setTenantDisabled(disabled: boolean): void {
+    this.#transaction(() => {
+      this.#run("UPDATE vault SET disabled = ? WHERE singleton = 1", disabled ? 1 : 0);
+    });
+  }
+
+  isTenantDisabled(): boolean {
+    const row = this.#get<{ disabled: number }>("SELECT disabled FROM vault WHERE singleton = 1");
+    return row?.disabled === 1;
+  }
+
+  issueUserInvite(verifier: string, quotaBytes: number, expiresAtMs: number, now: number): void {
+    this.#transaction(() => {
+      this.#run("DELETE FROM user_invites WHERE expires_at <= ?", now);
+      this.#run("INSERT INTO user_invites(verifier, quota_bytes, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        verifier, quotaBytes, expiresAtMs, now);
+    });
+  }
+
+  consumeUserInvite(verifier: string, now: number): { quotaBytes: number } {
+    return this.#transaction(() => {
+      this.#run("DELETE FROM user_invites WHERE expires_at <= ?", now);
+      const row = this.#get<{ quotaBytes: number }>(
+        "SELECT quota_bytes AS quotaBytes FROM user_invites WHERE verifier = ? AND expires_at > ?", verifier, now);
+      if (!row) throw new ProtocolError("invitation_invalid");
+      this.#run("DELETE FROM user_invites WHERE verifier = ?", verifier);
+      return { quotaBytes: row.quotaBytes };
+    });
+  }
+
+  createUser(record: UserRecord): void {
+    this.#transaction(() => {
+      const existing = this.#get("SELECT 1 FROM users WHERE username = ?", record.username);
+      if (existing) throw new ProtocolError("name_conflict");
+      this.#run(
+        "INSERT INTO users(user_id, username, is_primary, quota_bytes, created_at, disabled_at) VALUES (?, ?, ?, ?, ?, ?)",
+        record.userId, record.username, record.isPrimary ? 1 : 0, record.quotaBytes, record.createdAtMs, record.disabledAtMs);
+    });
+  }
+
+  getUserByUsername(username: string): UserRecord | null {
+    const row = this.#get<{
+      userId: string; username: string; isPrimary: number; quotaBytes: number; createdAtMs: number; disabledAtMs: number | null;
+    }>("SELECT user_id AS userId, username, is_primary AS isPrimary, quota_bytes AS quotaBytes, created_at AS createdAtMs, disabled_at AS disabledAtMs FROM users WHERE username = ?", username);
+    if (!row) return null;
+    return { ...row, isPrimary: row.isPrimary === 1 };
+  }
+
+  listUsers(): UserRecord[] {
+    return this.#all<{
+      userId: string; username: string; isPrimary: number; quotaBytes: number; createdAtMs: number; disabledAtMs: number | null;
+    }>("SELECT user_id AS userId, username, is_primary AS isPrimary, quota_bytes AS quotaBytes, created_at AS createdAtMs, disabled_at AS disabledAtMs FROM users ORDER BY created_at, username")
+      .map((row) => ({ ...row, isPrimary: row.isPrimary === 1 }));
+  }
+
+  updateUser(username: string, patch: { quotaBytes?: number; disabledAtMs?: number | null }): UserRecord {
+    return this.#transaction(() => {
+      const existing = this.getUserByUsername(username);
+      if (!existing) throw new ProtocolError("not_found");
+      const nextQuota = patch.quotaBytes ?? existing.quotaBytes;
+      const nextDisabled = patch.disabledAtMs !== undefined ? patch.disabledAtMs : existing.disabledAtMs;
+      this.#run("UPDATE users SET quota_bytes = ?, disabled_at = ? WHERE username = ?", nextQuota, nextDisabled, username);
+      return { ...existing, quotaBytes: nextQuota, disabledAtMs: nextDisabled };
+    });
+  }
+
+  claimPrimaryUsername(username: string, quotaBytes: number, now: number): UserRecord {
+    return this.#transaction(() => {
+      if (this.#get("SELECT 1 FROM users WHERE is_primary = 1")) throw new ProtocolError("name_conflict");
+      if (this.#get("SELECT 1 FROM users WHERE username = ?", username)) throw new ProtocolError("name_conflict");
+      const userId = this.#state().vaultId;
+      const record: UserRecord = { userId, username, isPrimary: true, quotaBytes, createdAtMs: now, disabledAtMs: null };
+      this.#run(
+        "INSERT INTO users(user_id, username, is_primary, quota_bytes, created_at, disabled_at) VALUES (?, ?, ?, ?, ?, ?)",
+        record.userId, record.username, 1, record.quotaBytes, record.createdAtMs, null);
+      return record;
+    });
+  }
+
   isDeviceKeyConfirmed(deviceId: string): boolean {
     return Boolean(this.#get("SELECT 1 FROM confirmed_devices WHERE device_id = ?", deviceId) ||
       this.#get("SELECT 1 FROM devices WHERE id = ? AND key_confirmed = 1 AND revoked_at IS NULL", deviceId));
   }
 
   recordCheckpointHint(deviceId: string, revision: number): void {
-    this.#run(`UPDATE devices SET observed_revision = MAX(COALESCE(observed_revision, 0), ?)
-      WHERE id = ? AND revoked_at IS NULL AND ? <= (SELECT revision FROM vault WHERE singleton = 1)`, revision, deviceId, revision);
+    this.#run(`UPDATE devices SET observed_revision = ?
+      WHERE id = ? AND revoked_at IS NULL
+        AND COALESCE(observed_revision, -1) < ?
+        AND ? <= (SELECT revision FROM vault WHERE singleton = 1)`, revision, deviceId, revision, revision);
   }
 
   metrics(now: number) {
@@ -254,7 +380,7 @@ export class SqliteVaultStore implements VaultStore {
     if (!device) return null;
     const now = Date.now();
     const prior = this.#lastSeenCache.get(device.id) ?? 0;
-    if (now - prior >= minute) {
+    if (now - prior >= 15 * minute) {
       this.#lastSeenCache.set(device.id, now);
       this.#run("UPDATE devices SET last_seen_at = ? WHERE id = ?", now, device.id);
     }
@@ -619,6 +745,7 @@ export class SqliteVaultStore implements VaultStore {
   claimReclamation(now: number, protectedObjects: readonly string[]): BlobObject[] {
     return this.#transaction(() => {
       this.#run("DELETE FROM invitations WHERE expires_at <= ?", now);
+      this.#run("DELETE FROM user_invites WHERE expires_at <= ?", now);
       this.#run("DELETE FROM requests WHERE resets_at <= ?", now);
       this.#run("DELETE FROM cursors WHERE expires_at <= ?", now);
       this.#run("DELETE FROM snapshots WHERE expires_at <= ?", now);
