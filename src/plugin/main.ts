@@ -1,4 +1,5 @@
-import { FileSystemAdapter, Notice, Platform, Plugin, TFile } from "obsidian";
+import { FileSystemAdapter, MarkdownView, Notice, Platform, Plugin, TFile } from "obsidian";
+import type { EditorView } from "@codemirror/view";
 import {
   ApiError, VaultApi, fetchAuthParams, fetchRecoveryKey, listAccountDevices, loginWithPassword,
   recoverAccountPassword, redeemDevice, revokeAccountDevice,
@@ -8,6 +9,7 @@ import { IntegrityError, VaultCrypto } from "../client/crypto.ts";
 import { SyncFilter, normalizeExcludedFolders } from "../client/filter.ts";
 import { DurableJournal } from "../client/journal.ts";
 import type { Bytes } from "../client/journal.ts";
+import { merge3 } from "../client/merge.ts";
 import { PortablePaths } from "../client/paths.ts";
 import { Reconciler } from "../client/reconcile.ts";
 import type { DeletedFileEntry, SyncProgress } from "../client/reconcile.ts";
@@ -24,12 +26,19 @@ import {
 } from "./key-wrap.ts";
 import type { AttachmentFilters, ConfigSyncOptions, DeviceProfile } from "./key-wrap.ts";
 import { ObsidianVault, leafPaths } from "./obsidian-vault.ts";
+import { createLiveCursorExtension, setRemoteCursorsEffect } from "./live-cursors.ts";
+import type { LocalCursorPosition } from "./live-cursors.ts";
+import { colorForDevice, derivePresenceKey, openPresence, quickDocHash, sealPresence } from "./presence.ts";
+import type { PresencePayload, RemoteCursor } from "./presence.ts";
 import { ForegroundScheduler } from "./scheduler.ts";
 import {
   clearUnlockedSession, hasOsKeychain, loadUnlockedSession, saveUnlockedSession,
 } from "./session-store.ts";
 import { CloudSyncSettings } from "./ui.ts";
-import { DeletedFilesModal, IssuesModal, SyncLogModal, UnlockModal, VersionsModal } from "./ui-modals.ts";
+import {
+  ConflictResolveModal, DeletedFilesModal, IssuesModal, SyncLogModal, UnlockModal,
+  VaultHealthModal, VersionsModal,
+} from "./ui-modals.ts";
 import { WakeClient } from "./wake-client.ts";
 
 export interface DecryptedVaultChoice {
@@ -59,6 +68,28 @@ export interface VaultStorageSummary {
   quotaBytes: number;
 }
 
+export interface ConflictPair {
+  originalPath: string;
+  conflictPath: string;
+}
+
+export interface VaultHealthReport {
+  localFileCount: number;
+  syncedCount: number;
+  deletedCount: number;
+  filteredCount: number;
+  heldCount: number;
+  missingCount: number;
+  conflictCount: number;
+  checkpointRevision: number | null;
+  remoteRevision: number | null;
+  blobBytes: number | null;
+  quotaBytes: number | null;
+  liveConnected: boolean;
+  autoMergeEnabled: boolean;
+  liveCursorsEnabled: boolean;
+}
+
 interface ActiveDevice {
   engine: Reconciler;
   api: VaultApi;
@@ -69,6 +100,7 @@ interface ActiveDevice {
   journal: DurableJournal;
   storage: EncryptedIndexedJournal;
   wake: WakeClient;
+  presenceKey: CryptoKey;
   lifecycle: AbortController;
   masterKey: Bytes;
   credential: string;
@@ -121,10 +153,20 @@ export default class CloudSyncPlugin extends Plugin {
   #bootstrapConflict = false;
   #notifiedConflicts = new Set<string>();
   #statusListeners = new Set<() => void>();
+  #remoteCursors = new Map<string, RemoteCursor>();
+  #pendingRemoteCursors = new Map<string, RemoteCursor>();
+  #cursorThrottleTimer: ReturnType<typeof setTimeout> | undefined;
+  #cursorCleanupTimer: ReturnType<typeof setInterval> | undefined;
+  #fastSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  #fastSaveMaxTimer: ReturnType<typeof setTimeout> | undefined;
+  #pendingCursor: { path: string | null; pos: LocalCursorPosition; docHash?: string } | null = null;
+  #lastCursorSentAt = 0;
 
   get connected(): boolean { return this.#profile !== null; }
   get unlocked(): boolean { return this.#session !== null; }
   get liveConnected(): boolean { return this.#session?.wake.connected ?? false; }
+  get liveCursorsEnabled(): boolean { return this.#profile?.liveCursors !== false; }
+  get autoMergeEnabled(): boolean { return this.#profile?.autoMerge !== false; }
   get invalidProfile(): boolean { return this.#profileInvalid; }
   get status(): string { return this.#status; }
   get progress(): SyncProgress | null { return this.#progress; }
@@ -187,8 +229,18 @@ export default class CloudSyncPlugin extends Plugin {
     this.addCommand({ id: "show-status", name: "Show sync status", callback: () => new IssuesModal(this.app, this).open() });
     this.addCommand({ id: "retained-versions", name: "View version history", callback: () => this.#showVersions() });
     this.addCommand({ id: "deleted-files", name: "View deleted files", callback: () => this.#showDeletedFiles() });
+    this.addCommand({ id: "resolve-conflicts", name: "Resolve sync conflicts", callback: () => {
+      if (!this.#session) { new Notice("Unlock CloudSync in settings"); return; }
+      new ConflictResolveModal(this.app, this).open();
+    } });
+    this.addCommand({ id: "vault-health", name: "Vault health check", callback: () => {
+      if (!this.#session) { new Notice("Unlock CloudSync in settings"); return; }
+      new VaultHealthModal(this.app, this).open();
+    } });
     this.addCommand({ id: "activity-log", name: "View sync activity log", callback: () => new SyncLogModal(this.app, this).open() });
     this.addRibbonIcon("refresh-cw", "CloudSync status", () => this.#openPrimaryModal());
+    this.registerEditorExtension(createLiveCursorExtension((view, pos, docChanged) => this.#onEditorUpdate(view, pos, docChanged)));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.#onActiveLeafChange()));
 
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
       if (!(file instanceof TFile) || !this.#session) return;
@@ -831,6 +883,8 @@ export default class CloudSyncPlugin extends Plugin {
     configSync?: ConfigSyncOptions;
     deviceName?: string;
     vaultName?: string;
+    liveCursors?: boolean;
+    autoMerge?: boolean;
   }): Promise<void> {
     const profile = this.#profile;
     const session = this.#session;
@@ -842,9 +896,18 @@ export default class CloudSyncPlugin extends Plugin {
       ...(patch.configSync !== undefined ? { configSync: { ...patch.configSync } } : {}),
       ...(patch.deviceName !== undefined ? { deviceName: patch.deviceName.trim() || defaultDeviceName() } : {}),
       ...(patch.vaultName !== undefined ? { vaultName: patch.vaultName.trim() || this.app.vault.getName() } : {}),
+      ...(patch.liveCursors !== undefined ? { liveCursors: patch.liveCursors } : {}),
+      ...(patch.autoMerge !== undefined ? { autoMerge: patch.autoMerge } : {}),
     };
     await this.saveData(next);
     this.#profile = next;
+    if (patch.liveCursors === false) {
+      this.#remoteCursors.clear();
+      this.#dispatchRemoteCursors();
+      void this.#sendPresenceNow({ path: null, line: 0, ch: 0, deviceName: next.deviceName ?? defaultDeviceName(), ts: Date.now() });
+    } else if (patch.liveCursors === true) {
+      this.#dispatchRemoteCursors();
+    }
     session.filter.update({
       excludedFolders: next.excludedFolders ?? [],
       filters: { ...defaultAttachmentFilters, ...(next.filters ?? {}) },
@@ -880,6 +943,7 @@ export default class CloudSyncPlugin extends Plugin {
         configSync: { ...defaultConfigSyncOptions, ...(profile.configSync ?? {}) },
       });
       const vaultCrypto = await VaultCrypto.importKey(profile.vaultId, vaultKey, paths);
+      const presenceKey = await derivePresenceKey(vaultKey, profile.vaultId);
       // Journal key uses the stored key (masterKey) so legacy profiles keep their exact IndexedDB key
       const journalKey = await journalEncryptionKey(profile, masterKey);
       storage = await EncryptedIndexedJournal.open(profile.deviceId, journalKey);
@@ -909,9 +973,13 @@ export default class CloudSyncPlugin extends Plugin {
         vault: vaultAdapter,
         paths,
         filter,
+        autoMergeText: () => this.autoMergeEnabled,
         interrupt: () => lifecycle.signal.throwIfAborted(),
         onEvent: (event) => {
           this.activityLog.record(event);
+          if (event.kind === "info" && event.detail === "auto-merged" && event.path) {
+            new Notice(`CloudSync auto-merged ${event.path}`, 4000);
+          }
           if (event.kind === "conflict" && event.path && !this.#notifiedConflicts.has(event.path)) {
             this.#notifiedConflicts.add(event.path);
             new Notice(`CloudSync conflict saved: ${event.path}`, 7000);
@@ -936,16 +1004,30 @@ export default class CloudSyncPlugin extends Plugin {
         },
         onStateChange: (connected) => {
           this.activityLog.record({ kind: "info", detail: connected ? "Live push connected" : "Live push disconnected" });
+          if (!connected) {
+            this.#remoteCursors.clear();
+            this.#pendingRemoteCursors.clear();
+            this.#dispatchRemoteCursors();
+          }
           this.#renderStatusBar();
           this.#notifyStatusListeners();
         },
+        onPresence: (remoteDeviceId, ciphertext) => {
+          void this.#handleIncomingPresence(remoteDeviceId, ciphertext);
+        },
+        onPresenceGone: (remoteDeviceId) => {
+          const a = this.#remoteCursors.delete(remoteDeviceId);
+          const b = this.#pendingRemoteCursors.delete(remoteDeviceId);
+          if (a || b) this.#dispatchRemoteCursors();
+        },
       });
       this.#session = {
-        api, primaryApi, engine, vaultCrypto, vaultAdapter, filter, journal, storage, wake, lifecycle, release,
+        api, primaryApi, engine, vaultCrypto, vaultAdapter, filter, journal, storage, wake, presenceKey, lifecycle, release,
         masterKey: masterKey.slice(),
         credential,
         lastCheckpoint: initialCheckpoint,
       };
+      this.#startCursorCleanup();
       this.#scheduler = new ForegroundScheduler({
         available: () => this.#available(),
         liveConnected: () => this.#session?.wake.connected ?? false,
@@ -971,6 +1053,7 @@ export default class CloudSyncPlugin extends Plugin {
     if (!session) return;
     this.#session = null;
     this.#progress = null;
+    this.#stopCursorPresence();
     const scheduler = this.#scheduler;
     this.#scheduler = null;
     session.wake.stop();
@@ -995,6 +1078,17 @@ export default class CloudSyncPlugin extends Plugin {
       session.lastCheckpoint = state.checkpoint;
       const issues = state.issueList.length;
       this.#updateStatus(issues ? `Synced with ${issues} local ${issues === 1 ? "issue" : "issues"}` : "Up to date");
+      if (this.#pendingRemoteCursors.size > 0) {
+        let promoted = false;
+        for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+          const md = leaf.view;
+          if (!(md instanceof MarkdownView) || !md.file) continue;
+          const cm = (md.editor as unknown as { cm?: EditorView }).cm;
+          const hash = quickDocHash(cm ? cm.state.doc.toString() : md.editor.getValue());
+          if (this.#promotePendingCursorsForPath(md.file.path, hash)) promoted = true;
+        }
+        if (promoted) this.#dispatchRemoteCursors();
+      }
     } catch (error) {
       if (this.#session === session) this.#updateStatus(error instanceof IntegrityError ? "Authentication or integrity check failed" : "Sync paused. Review status.");
       throw error;
@@ -1311,5 +1405,355 @@ export default class CloudSyncPlugin extends Plugin {
     if (!this.#session) throw new Error("Unlock CloudSync in settings");
     await this.#session.engine.restoreFile(fileId, revision, destination);
     await this.syncNow();
+  }
+
+  async listActiveConflicts(): Promise<ConflictPair[]> {
+    const session = this.#session;
+    if (!session) return [];
+    const state = await session.journal.read();
+    const pairs: ConflictPair[] = [];
+    const seen = new Set<string>();
+    for (const issue of state.issueList) {
+      if (issue.kind !== "conflict" || issue.paths.length !== 2) continue;
+      const conflictCopy = issue.paths.find((p) => p.includes(" (CloudSync conflict "));
+      const original = issue.paths.find((p) => p !== conflictCopy);
+      if (!conflictCopy || !original || seen.has(conflictCopy)) continue;
+      if (await this.localFileExists(original) && await this.localFileExists(conflictCopy)) {
+        seen.add(conflictCopy);
+        pairs.push({ originalPath: original, conflictPath: conflictCopy });
+      }
+    }
+    return pairs;
+  }
+
+  async resolveConflict(
+    originalPath: string,
+    conflictPath: string,
+    resolution: "keep-current" | "use-conflict" | "combine",
+  ): Promise<void> {
+    const session = this.#session;
+    if (!session) throw new Error("Unlock CloudSync first");
+    const originalFile = this.app.vault.getAbstractFileByPath(originalPath);
+    const conflictFile = this.app.vault.getAbstractFileByPath(conflictPath);
+    if (!(originalFile instanceof TFile) || !(conflictFile instanceof TFile)) {
+      throw new Error("One of the conflict files no longer exists locally");
+    }
+
+    if (resolution === "use-conflict") {
+      const bytes = await this.app.vault.readBinary(conflictFile);
+      await this.app.vault.modifyBinary(originalFile, bytes);
+    } else if (resolution === "combine") {
+      const currentText = await this.app.vault.read(originalFile);
+      const conflictText = await this.app.vault.read(conflictFile);
+      const outcome = merge3("", currentText, conflictText, { local: "Current", remote: "Conflict Copy" });
+      const combined = outcome.kind === "merged" ? outcome.text : outcome.markedText;
+      await this.app.vault.modify(originalFile, combined);
+    }
+
+    await this.app.vault.trash(conflictFile, false);
+    await this.dismissIssues();
+    await this.syncNow();
+
+    if (resolution === "combine") {
+      const leaf = this.app.workspace.getLeaf(false);
+      await leaf.openFile(originalFile);
+    }
+  }
+
+  async openFilesSideBySide(leftPath: string, rightPath: string): Promise<void> {
+    const leftFile = this.app.vault.getAbstractFileByPath(leftPath);
+    const rightFile = this.app.vault.getAbstractFileByPath(rightPath);
+    if (leftFile instanceof TFile) {
+      await this.app.workspace.getLeaf(false).openFile(leftFile);
+    }
+    if (rightFile instanceof TFile) {
+      await this.app.workspace.getLeaf("split").openFile(rightFile);
+    }
+  }
+
+  async getHealthReport(): Promise<VaultHealthReport | null> {
+    const session = this.#session;
+    if (!session) return null;
+    const [state, missing, conflicts, storage, localFiles] = await Promise.all([
+      session.journal.read(),
+      this.missingLocalFiles(),
+      this.listActiveConflicts(),
+      this.getStorageSummary(),
+      session.vaultAdapter.list(),
+    ]);
+    let syncedCount = 0;
+    let deletedCount = 0;
+    let filteredCount = 0;
+    let heldCount = 0;
+    for (const head of Object.values(state.heads)) {
+      if (head.digest === null) deletedCount++;
+      else if (head.digest === "filtered") filteredCount++;
+      else if (head.held) heldCount++;
+      else syncedCount++;
+    }
+    return {
+      localFileCount: localFiles.length,
+      syncedCount,
+      deletedCount,
+      filteredCount,
+      heldCount,
+      missingCount: missing.length,
+      conflictCount: conflicts.length,
+      checkpointRevision: state.checkpoint?.revision ?? null,
+      remoteRevision: storage?.revision ?? null,
+      blobBytes: storage?.blobBytes ?? null,
+      quotaBytes: storage?.quotaBytes ?? null,
+      liveConnected: this.liveConnected,
+      autoMergeEnabled: this.autoMergeEnabled,
+      liveCursorsEnabled: this.liveCursorsEnabled,
+    };
+  }
+
+  async forceFullRescan(): Promise<void> {
+    if (!this.#session) throw new Error("Unlock CloudSync first");
+    this.#session.engine.clearStatCache();
+    await this.syncNow();
+  }
+
+  #startCursorCleanup(): void {
+    if (this.#cursorCleanupTimer !== undefined) clearInterval(this.#cursorCleanupTimer);
+    this.#cursorCleanupTimer = setInterval(() => {
+      const now = Date.now();
+      const staleCutoff = now - 20_000;
+      const pendingFallbackCutoff = now - 4_000;
+      let changed = false;
+      for (const [id, cursor] of this.#remoteCursors) {
+        if (cursor.updatedAt < staleCutoff) {
+          this.#remoteCursors.delete(id);
+          changed = true;
+        }
+      }
+      for (const [id, pending] of this.#pendingRemoteCursors) {
+        if (pending.updatedAt < staleCutoff) {
+          this.#pendingRemoteCursors.delete(id);
+        } else if (pending.updatedAt < pendingFallbackCutoff) {
+          // If sync is paused or diverged for >4s, fall back to showing latest cursor position
+          this.#pendingRemoteCursors.delete(id);
+          this.#remoteCursors.set(id, pending);
+          changed = true;
+        }
+      }
+      if (changed) this.#dispatchRemoteCursors();
+    }, 2_000);
+  }
+
+  #stopCursorPresence(): void {
+    if (this.#cursorThrottleTimer !== undefined) {
+      clearTimeout(this.#cursorThrottleTimer);
+      this.#cursorThrottleTimer = undefined;
+    }
+    if (this.#cursorCleanupTimer !== undefined) {
+      clearInterval(this.#cursorCleanupTimer);
+      this.#cursorCleanupTimer = undefined;
+    }
+    this.#clearFastSaveTimers();
+    this.#pendingCursor = null;
+    this.#remoteCursors.clear();
+    this.#pendingRemoteCursors.clear();
+    this.#dispatchRemoteCursors();
+  }
+
+  #clearFastSaveTimers(): void {
+    if (this.#fastSaveTimer !== undefined) {
+      clearTimeout(this.#fastSaveTimer);
+      this.#fastSaveTimer = undefined;
+    }
+    if (this.#fastSaveMaxTimer !== undefined) {
+      clearTimeout(this.#fastSaveMaxTimer);
+      this.#fastSaveMaxTimer = undefined;
+    }
+  }
+
+  #scheduleFastSave(view: MarkdownView): void {
+    const flush = () => {
+      this.#clearFastSaveTimers();
+      if (!this.#session || !this.liveConnected || !view.file) return;
+      if (this.#session.vaultAdapter.isMutating(view.file.path)) return;
+      void view.save().catch(() => {});
+    };
+    if (this.#fastSaveTimer !== undefined) clearTimeout(this.#fastSaveTimer);
+    this.#fastSaveTimer = setTimeout(flush, 300);
+    if (this.#fastSaveMaxTimer === undefined) {
+      this.#fastSaveMaxTimer = setTimeout(flush, 700);
+    }
+  }
+
+  #promotePendingCursorsForPath(path: string, localHash: string): boolean {
+    let promoted = false;
+    for (const [id, pending] of this.#pendingRemoteCursors) {
+      if (pending.path === path && (!pending.docHash || pending.docHash === localHash)) {
+        this.#pendingRemoteCursors.delete(id);
+        this.#remoteCursors.set(id, pending);
+        promoted = true;
+      }
+    }
+    return promoted;
+  }
+
+  #localDocHashForPath(path: string): string | null {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      const view = leaf.view;
+      if (!(view instanceof MarkdownView) || view.file?.path !== path) continue;
+      const cm = (view.editor as unknown as { cm?: EditorView }).cm;
+      return quickDocHash(cm ? cm.state.doc.toString() : view.editor.getValue());
+    }
+    return null;
+  }
+
+  #onEditorUpdate(view: EditorView, pos: LocalCursorPosition, docChanged: boolean): void {
+    if (!this.#session) return;
+
+    // 1. If this editor's text just updated (e.g. from incoming sync), immediately promote any matching held remote cursors!
+    if (docChanged && this.#pendingRemoteCursors.size > 0) {
+      for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+        const md = leaf.view;
+        if (!(md instanceof MarkdownView) || !md.file) continue;
+        const cm = (md.editor as unknown as { cm?: EditorView }).cm;
+        if (cm !== view) continue;
+        const hash = quickDocHash(view.state.doc.toString());
+        if (this.#promotePendingCursorsForPath(md.file.path, hash)) {
+          queueMicrotask(() => this.#dispatchRemoteCursors());
+        }
+        break;
+      }
+    }
+
+    if (!this.liveConnected) return;
+    const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!activeView?.file) return;
+    const activeCm = (activeView.editor as unknown as { cm?: EditorView }).cm;
+    if (activeCm !== view) return;
+
+    // 2. When the user types/deletes in the active editor, flush Obsidian's 2s auto-save buffer fast so text syncs in lockstep!
+    if (docChanged && !this.#session.vaultAdapter.isMutating(activeView.file.path)) {
+      this.#scheduleFastSave(activeView);
+    }
+
+    if (!this.liveCursorsEnabled) return;
+    const docHash = quickDocHash(view.state.doc.toString());
+    this.#scheduleCursorSend(activeView.file.path, pos, docHash);
+  }
+
+  #onActiveLeafChange(): void {
+    const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (activeView?.file) {
+      const cm = (activeView.editor as unknown as { cm?: EditorView }).cm;
+      const hash = quickDocHash(cm ? cm.state.doc.toString() : activeView.editor.getValue());
+      this.#promotePendingCursorsForPath(activeView.file.path, hash);
+    }
+    this.#dispatchRemoteCursors();
+    if (!this.#session || !this.liveConnected || !this.liveCursorsEnabled) return;
+    if (!activeView?.file) {
+      this.#scheduleCursorSend(null, { line: 0, ch: 0, endLine: 0, endCh: 0 });
+      return;
+    }
+    const cursor = activeView.editor.getCursor("head");
+    const anchor = activeView.editor.getCursor("anchor");
+    const cm = (activeView.editor as unknown as { cm?: EditorView }).cm;
+    const docHash = quickDocHash(cm ? cm.state.doc.toString() : activeView.editor.getValue());
+    this.#scheduleCursorSend(activeView.file.path, {
+      line: cursor.line,
+      ch: cursor.ch,
+      endLine: anchor.line,
+      endCh: anchor.ch,
+    }, docHash);
+  }
+
+  #scheduleCursorSend(path: string | null, pos: LocalCursorPosition, docHash?: string): void {
+    this.#pendingCursor = { path, pos, ...(docHash ? { docHash } : {}) };
+    const elapsed = Date.now() - this.#lastCursorSentAt;
+    const delay = elapsed >= 150 ? 0 : 150 - elapsed;
+    if (this.#cursorThrottleTimer !== undefined) return;
+    this.#cursorThrottleTimer = setTimeout(() => {
+      this.#cursorThrottleTimer = undefined;
+      const pending = this.#pendingCursor;
+      this.#pendingCursor = null;
+      if (!pending || !this.#profile) return;
+      this.#lastCursorSentAt = Date.now();
+      void this.#sendPresenceNow({
+        path: pending.path,
+        line: pending.pos.line,
+        ch: pending.pos.ch,
+        endLine: pending.pos.endLine,
+        endCh: pending.pos.endCh,
+        deviceName: this.#profile.deviceName ?? defaultDeviceName(),
+        ts: this.#lastCursorSentAt,
+        ...(pending.docHash ? { docHash: pending.docHash } : {}),
+      });
+    }, delay);
+  }
+
+  async #sendPresenceNow(payload: PresencePayload): Promise<void> {
+    const session = this.#session;
+    const profile = this.#profile;
+    if (!session || !profile || !session.wake.connected) return;
+    try {
+      const ciphertext = await sealPresence(session.presenceKey, profile.vaultId, profile.deviceId, payload);
+      session.wake.sendPresence(ciphertext);
+    } catch {
+      // Presence is best-effort ephemeral telemetry
+    }
+  }
+
+  async #handleIncomingPresence(remoteDeviceId: string, ciphertext: string): Promise<void> {
+    const session = this.#session;
+    const profile = this.#profile;
+    if (!session || !profile || !this.liveCursorsEnabled) return;
+    if (remoteDeviceId === profile.deviceId) return;
+    const payload = await openPresence(session.presenceKey, profile.vaultId, remoteDeviceId, ciphertext);
+    if (!payload) return;
+    if (payload.path === null) {
+      const a = this.#remoteCursors.delete(remoteDeviceId);
+      const b = this.#pendingRemoteCursors.delete(remoteDeviceId);
+      if (a || b) this.#dispatchRemoteCursors();
+      return;
+    }
+    const cursor: RemoteCursor = {
+      deviceId: remoteDeviceId,
+      deviceName: payload.deviceName || `Device ${remoteDeviceId.slice(0, 6)}`,
+      color: colorForDevice(remoteDeviceId),
+      path: payload.path,
+      line: payload.line,
+      ch: payload.ch,
+      ...(payload.endLine !== undefined ? { endLine: payload.endLine } : {}),
+      ...(payload.endCh !== undefined ? { endCh: payload.endCh } : {}),
+      ...(payload.docHash ? { docHash: payload.docHash } : {}),
+      updatedAt: Date.now(),
+    };
+
+    const localHash = this.#localDocHashForPath(payload.path);
+    if (payload.docHash && localHash !== null && payload.docHash !== localHash) {
+      // Peer edited text that has not landed here yet; hold cursor until matching text arrives!
+      this.#pendingRemoteCursors.set(remoteDeviceId, cursor);
+      return;
+    }
+
+    this.#pendingRemoteCursors.delete(remoteDeviceId);
+    this.#remoteCursors.set(remoteDeviceId, cursor);
+    this.#dispatchRemoteCursors();
+  }
+
+  #dispatchRemoteCursors(): void {
+    const enabled = this.liveCursorsEnabled && this.#session !== null;
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      const view = leaf.view;
+      if (!(view instanceof MarkdownView) || !view.file) continue;
+      const cm = (view.editor as unknown as { cm?: EditorView }).cm;
+      if (!cm) continue;
+      const filePath = view.file.path;
+      const matching = enabled
+        ? [...this.#remoteCursors.values()].filter((c) => c.path === filePath)
+        : [];
+      try {
+        cm.dispatch({ effects: setRemoteCursorsEffect.of(matching) });
+      } catch {
+        // Ignore if editor is detaching
+      }
+    }
   }
 }
