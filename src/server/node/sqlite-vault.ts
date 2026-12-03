@@ -3,11 +3,14 @@ import type { SQLInputValue, StatementSync } from "node:sqlite";
 import { protocolDefaults } from "../../protocol/v1.ts";
 import type {
   ChangePage, ChangeQuery, CommitRequest, CommitResponse, Device, PageQuery,
-  SnapshotPage, VaultLimits, VaultSummary, VersionDescriptor, VersionsPage,
+  RegistrationMode, SnapshotPage, VaultLimits, VaultSummary, VersionDescriptor, VersionsPage,
 } from "../../protocol/v1.ts";
-import { ProtocolError, parseCommitResponse, parseLimits, parseVersionDescriptor } from "../../protocol/validation.ts";
+import { ProtocolError, defaultUserQuotaBytes, parseCommitResponse, parseLimits, parseVersionDescriptor } from "../../protocol/validation.ts";
 import { newSecret } from "../crypto.ts";
-import type { AccountRecord, Authority, BlobObject, StagedBlob, UserRecord, VaultIdentity, VaultStore } from "../stores.ts";
+import type {
+  AccountRecord, Authority, BlobObject, ServerConfigRecord, StagedBlob,
+  UserInviteRecord, UserRecord, VaultIdentity, VaultStore,
+} from "../stores.ts";
 import { schema } from "./sqlite-schema.ts";
 
 interface VaultState extends VaultIdentity {
@@ -37,7 +40,7 @@ type CursorState = (
 const blobColumns = "id, object_key AS objectKey, size AS ciphertextBytes, digest, state, lease_until AS leaseUntil";
 const minute = 60_000;
 const defaultQuota = 10 * 1024 ** 3;
-const schemaVersion = 6;
+const schemaVersion = 7;
 
 function fromDatabase<T>(value: string, parse: (value: unknown) => T): T {
   try {
@@ -91,7 +94,7 @@ export class SqliteVaultStore implements VaultStore {
         if (version === 0) {
           this.#db.exec(schema);
           this.#db.exec(`PRAGMA user_version = ${schemaVersion}`);
-        } else if (version === 5 || version === 4 || version === 3 || version === 2 || (version === 1 && !this.#get("SELECT 1 FROM vault WHERE revision > 0"))) {
+        } else if (version === 6 || version === 5 || version === 4 || version === 3 || version === 2 || (version === 1 && !this.#get("SELECT 1 FROM vault WHERE revision > 0"))) {
           if (version === 1) {
             this.#db.exec("ALTER TABLE vault ADD COLUMN key_proof_verifier TEXT;");
             this.#db.exec("ALTER TABLE devices ADD COLUMN key_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (key_confirmed IN (0, 1));");
@@ -146,6 +149,29 @@ export class SqliteVaultStore implements VaultStore {
                 created_at INTEGER NOT NULL
               ) STRICT;
               CREATE INDEX IF NOT EXISTS user_invites_expiry ON user_invites(expires_at);
+            `);
+          }
+          if (version <= 6) {
+            this.#db.exec(`
+              ALTER TABLE user_invites ADD COLUMN invite_id TEXT;
+              UPDATE user_invites SET invite_id = substr(verifier, 1, 16) WHERE invite_id IS NULL;
+              CREATE UNIQUE INDEX IF NOT EXISTS user_invites_id ON user_invites(invite_id);
+              CREATE TABLE IF NOT EXISTS server_config (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                admin_username TEXT,
+                admin_salt TEXT,
+                admin_hash TEXT,
+                registration_mode TEXT NOT NULL DEFAULT 'invite' CHECK (registration_mode IN ('invite', 'open', 'closed')),
+                default_quota_bytes INTEGER NOT NULL DEFAULT 1073741824 CHECK (default_quota_bytes > 0),
+                max_users INTEGER,
+                setup_at INTEGER
+              ) STRICT;
+              CREATE TABLE IF NOT EXISTS admin_sessions (
+                token_hash TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+              ) STRICT;
+              CREATE INDEX IF NOT EXISTS admin_sessions_expiry ON admin_sessions(expires_at);
             `);
           }
           this.#db.exec(`PRAGMA user_version = ${schemaVersion}`);
@@ -270,12 +296,121 @@ export class SqliteVaultStore implements VaultStore {
     return row?.disabled === 1;
   }
 
-  issueUserInvite(verifier: string, quotaBytes: number, expiresAtMs: number, now: number): void {
+  getServerConfig(): ServerConfigRecord {
+    const row = this.#get<{
+      adminUsername: string | null;
+      adminSalt: string | null;
+      adminHash: string | null;
+      registrationMode: RegistrationMode;
+      defaultQuotaBytes: number;
+      maxUsers: number | null;
+      setupAtMs: number | null;
+    }>("SELECT admin_username AS adminUsername, admin_salt AS adminSalt, admin_hash AS adminHash, registration_mode AS registrationMode, default_quota_bytes AS defaultQuotaBytes, max_users AS maxUsers, setup_at AS setupAtMs FROM server_config WHERE singleton = 1");
+    if (!row) {
+      return {
+        adminUsername: null,
+        adminSalt: null,
+        adminHash: null,
+        registrationMode: "invite",
+        defaultQuotaBytes: defaultUserQuotaBytes,
+        maxUsers: null,
+        setupAtMs: null,
+      };
+    }
+    return row;
+  }
+
+  setupAdmin(record: {
+    username: string;
+    salt: string;
+    hash: string;
+    registrationMode: RegistrationMode;
+    defaultQuotaBytes: number;
+    maxUsers: number | null;
+    now: number;
+  }): ServerConfigRecord {
+    return this.#transaction(() => {
+      const existing = this.getServerConfig();
+      if (existing.adminHash !== null) throw new ProtocolError("forbidden");
+      this.#run(
+        `INSERT INTO server_config(singleton, admin_username, admin_salt, admin_hash, registration_mode, default_quota_bytes, max_users, setup_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(singleton) DO UPDATE SET
+           admin_username = excluded.admin_username,
+           admin_salt = excluded.admin_salt,
+           admin_hash = excluded.admin_hash,
+           registration_mode = excluded.registration_mode,
+           default_quota_bytes = excluded.default_quota_bytes,
+           max_users = excluded.max_users,
+           setup_at = excluded.setup_at`,
+        record.username, record.salt, record.hash, record.registrationMode, record.defaultQuotaBytes, record.maxUsers, record.now,
+      );
+      return this.getServerConfig();
+    });
+  }
+
+  updateServerConfig(patch: {
+    registrationMode?: RegistrationMode;
+    defaultQuotaBytes?: number;
+    maxUsers?: number | null;
+    adminSalt?: string;
+    adminHash?: string;
+  }): ServerConfigRecord {
+    return this.#transaction(() => {
+      const current = this.getServerConfig();
+      const nextMode = patch.registrationMode ?? current.registrationMode;
+      const nextQuota = patch.defaultQuotaBytes ?? current.defaultQuotaBytes;
+      const nextMaxUsers = patch.maxUsers !== undefined ? patch.maxUsers : current.maxUsers;
+      const nextSalt = patch.adminSalt ?? current.adminSalt;
+      const nextHash = patch.adminHash ?? current.adminHash;
+      this.#run(
+        `INSERT INTO server_config(singleton, admin_username, admin_salt, admin_hash, registration_mode, default_quota_bytes, max_users, setup_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(singleton) DO UPDATE SET
+           admin_salt = excluded.admin_salt,
+           admin_hash = excluded.admin_hash,
+           registration_mode = excluded.registration_mode,
+           default_quota_bytes = excluded.default_quota_bytes,
+           max_users = excluded.max_users`,
+        current.adminUsername, nextSalt, nextHash, nextMode, nextQuota, nextMaxUsers, current.setupAtMs,
+      );
+      return this.getServerConfig();
+    });
+  }
+
+  createAdminSession(tokenHash: string, expiresAtMs: number, now: number): void {
+    this.#transaction(() => {
+      this.#run("DELETE FROM admin_sessions WHERE expires_at <= ?", now);
+      this.#run("INSERT INTO admin_sessions(token_hash, created_at, expires_at) VALUES (?, ?, ?)", tokenHash, now, expiresAtMs);
+    });
+  }
+
+  verifyAdminSession(tokenHash: string, now: number): boolean {
+    const row = this.#get<{ expiresAt: number }>("SELECT expires_at AS expiresAt FROM admin_sessions WHERE token_hash = ?", tokenHash);
+    return row !== undefined && row.expiresAt > now;
+  }
+
+  deleteAdminSession(tokenHash: string): void {
+    this.#run("DELETE FROM admin_sessions WHERE token_hash = ?", tokenHash);
+  }
+
+  issueUserInvite(inviteId: string, verifier: string, quotaBytes: number, expiresAtMs: number, now: number): void {
     this.#transaction(() => {
       this.#run("DELETE FROM user_invites WHERE expires_at <= ?", now);
-      this.#run("INSERT INTO user_invites(verifier, quota_bytes, expires_at, created_at) VALUES (?, ?, ?, ?)",
-        verifier, quotaBytes, expiresAtMs, now);
+      this.#run("INSERT INTO user_invites(verifier, invite_id, quota_bytes, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+        verifier, inviteId, quotaBytes, expiresAtMs, now);
     });
+  }
+
+  listUserInvites(now: number): UserInviteRecord[] {
+    return this.#all<UserInviteRecord>(
+      "SELECT invite_id AS inviteId, verifier, quota_bytes AS quotaBytes, expires_at AS expiresAtMs, created_at AS createdAtMs FROM user_invites WHERE expires_at > ? ORDER BY created_at DESC",
+      now,
+    );
+  }
+
+  revokeUserInvite(inviteId: string): boolean {
+    return this.#run("DELETE FROM user_invites WHERE invite_id = ?", inviteId) > 0;
   }
 
   consumeUserInvite(verifier: string, now: number): { quotaBytes: number } {

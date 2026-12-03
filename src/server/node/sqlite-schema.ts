@@ -24,11 +24,28 @@ export const schema = `
   ) STRICT;
   CREATE TABLE user_invites (
     verifier TEXT PRIMARY KEY,
+    invite_id TEXT NOT NULL UNIQUE,
     quota_bytes INTEGER NOT NULL CHECK (quota_bytes > 0),
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL
   ) STRICT;
   CREATE INDEX user_invites_expiry ON user_invites(expires_at);
+  CREATE TABLE server_config (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    admin_username TEXT,
+    admin_salt TEXT,
+    admin_hash TEXT,
+    registration_mode TEXT NOT NULL DEFAULT 'invite' CHECK (registration_mode IN ('invite', 'open', 'closed')),
+    default_quota_bytes INTEGER NOT NULL DEFAULT 1073741824 CHECK (default_quota_bytes > 0),
+    max_users INTEGER,
+    setup_at INTEGER
+  ) STRICT;
+  CREATE TABLE admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX admin_sessions_expiry ON admin_sessions(expires_at);
   CREATE TABLE registry (
     vault_id TEXT PRIMARY KEY,
     encrypted_name TEXT,

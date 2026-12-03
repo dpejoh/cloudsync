@@ -18,7 +18,13 @@ export const endpoints = {
   authTotpDisable: "/v1/auth/totp/disable",
   authDevices: "/v1/auth/devices",
   authDeviceRevoke: (deviceId: string) => `/v1/auth/devices/${deviceId}/revoke`,
+  serverInfo: "/v1/server/info",
+  adminSetup: "/v1/admin/setup",
+  adminLogin: "/v1/admin/login",
+  adminLogout: "/v1/admin/logout",
+  adminConfig: "/v1/admin/config",
   adminInvites: "/v1/admin/invites",
+  adminInvite: (inviteId: string) => `/v1/admin/invites/${encodeURIComponent(inviteId)}`,
   adminUsers: "/v1/admin/users",
   adminUser: (username: string) => `/v1/admin/users/${encodeURIComponent(username)}`,
   adminClaimUsername: "/v1/admin/claim-username",
@@ -299,15 +305,71 @@ export interface AuthCredentialRequest {
   totpCode?: string;
 }
 
+export type RegistrationMode = "invite" | "open" | "closed";
+
+export interface ServerInfoResponse {
+  adminConfigured: boolean;
+  setupTokenRequired: boolean;
+  registrationMode: RegistrationMode;
+  defaultQuotaBytes: number;
+}
+
+export interface AdminSetupRequest {
+  username: string;
+  password: string;
+  setupToken?: string;
+  registrationMode?: RegistrationMode;
+  defaultQuotaBytes?: number;
+  maxUsers?: number | null;
+}
+
+export interface AdminLoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface AdminSessionResponse {
+  token: string;
+  username: string;
+  expiresAtMs: number;
+}
+
+export interface AdminConfigResponse {
+  adminConfigured: boolean;
+  adminUsername: string | null;
+  registrationMode: RegistrationMode;
+  defaultQuotaBytes: number;
+  maxUsers: number | null;
+}
+
+export interface AdminUpdateConfigRequest {
+  registrationMode?: RegistrationMode;
+  defaultQuotaBytes?: number;
+  maxUsers?: number | null;
+  newPassword?: string;
+}
+
 export interface AdminInviteRequest {
   quotaBytes?: number;
   expiresInHours?: number;
 }
 
 export interface AdminInviteResponse {
+  inviteId: string;
   inviteCode: string;
   quotaBytes: number;
   expiresAtMs: number;
+}
+
+export interface AdminInviteSummary {
+  inviteId: string;
+  quotaBytes: number;
+  expiresAtMs: number;
+  createdAtMs: number;
+}
+
+export interface AdminInvitesResponse {
+  invites: AdminInviteSummary[];
 }
 
 export interface AdminUserSummary {
@@ -335,7 +397,7 @@ export interface AdminClaimUsernameRequest {
 }
 
 export interface UserSignupRequest {
-  inviteCode: string;
+  inviteCode?: string;
   username: string;
   vaultId: string;
   keyProof: string;

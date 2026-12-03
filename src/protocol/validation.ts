@@ -1,13 +1,15 @@
 import { errorStatus, protocolDefaults } from "./v1.ts";
 import type {
-  AdminClaimUsernameRequest, AdminInviteRequest, AdminInviteResponse, AdminUpdateUserRequest,
-  AdminUserSummary, AdminUsersResponse, AuthCredentialRequest, AuthLoginRequest, AuthLoginResponse,
+  AdminClaimUsernameRequest, AdminConfigResponse, AdminInviteRequest, AdminInviteResponse,
+  AdminInviteSummary, AdminInvitesResponse, AdminLoginRequest, AdminSessionResponse,
+  AdminSetupRequest, AdminUpdateConfigRequest, AdminUpdateUserRequest, AdminUserSummary,
+  AdminUsersResponse, AuthCredentialRequest, AuthLoginRequest, AuthLoginResponse,
   AuthParamsResponse, AuthPasswordRequest, AuthRecoverRequest, AuthRecoveryKeyRequest, AuthRecoveryKeyResponse,
   AuthSetupRequest, AuthTotpBeginResponse, AuthTotpConfirmRequest, AuthTotpDisableRequest,
   BlobReference, ChangePage, ChangeQuery, CommitRequest, CommitResponse, ConfirmKeyRequest, CreateVaultRequest, DevicesResponse,
-  ErrorCode, ErrorResponse, InvitationResponse, PageQuery, RedeemRequest, RedeemResponse,
-  SnapshotPage, UpdateVaultRequest, UserSignupRequest, UserSignupResponse, VaultLimits, VaultSummary, VaultsResponse,
-  VersionDescriptor, VersionsPage,
+  ErrorCode, ErrorResponse, InvitationResponse, PageQuery, RedeemRequest, RedeemResponse, RegistrationMode,
+  ServerInfoResponse, SnapshotPage, UpdateVaultRequest, UserSignupRequest, UserSignupResponse, VaultLimits,
+  VaultSummary, VaultsResponse, VersionDescriptor, VersionsPage,
 } from "./v1.ts";
 
 export class ProtocolError extends Error {
@@ -524,6 +526,99 @@ function isQuotaBytes(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= minUserQuotaBytes && value <= maxUserQuotaBytes;
 }
 
+export function isRegistrationMode(value: unknown): value is RegistrationMode {
+  return value === "invite" || value === "open" || value === "closed";
+}
+
+function isAdminUsername(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const normalized = normalizeUsername(value);
+  return /^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$/.test(normalized);
+}
+
+function isAdminPassword(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 12 && value.length <= 256;
+}
+
+export function parseServerInfoResponse(value: unknown): ServerInfoResponse {
+  const fields = object(value);
+  exactFields(fields, ["adminConfigured", "setupTokenRequired", "registrationMode", "defaultQuotaBytes"]);
+  const { adminConfigured, setupTokenRequired, registrationMode, defaultQuotaBytes } = fields;
+  if (typeof adminConfigured !== "boolean" || typeof setupTokenRequired !== "boolean" ||
+      !isRegistrationMode(registrationMode) || !isQuotaBytes(defaultQuotaBytes)) {
+    return invalid();
+  }
+  return { adminConfigured, setupTokenRequired, registrationMode, defaultQuotaBytes };
+}
+
+export function parseAdminSetupRequest(value: unknown): AdminSetupRequest {
+  const fields = object(value);
+  exactFields(fields, ["username", "password", "setupToken", "registrationMode", "defaultQuotaBytes", "maxUsers"]);
+  const { username, password, setupToken, registrationMode, defaultQuotaBytes, maxUsers } = fields;
+  if (!isAdminUsername(username) || !isAdminPassword(password)) return invalid();
+  if (setupToken !== undefined && (typeof setupToken !== "string" || setupToken.trim().length === 0 || setupToken.length > 256)) return invalid();
+  if (registrationMode !== undefined && !isRegistrationMode(registrationMode)) return invalid();
+  if (defaultQuotaBytes !== undefined && !isQuotaBytes(defaultQuotaBytes)) return invalid();
+  if (maxUsers !== undefined && maxUsers !== null && (!integer(maxUsers, 1) || maxUsers > 100_000)) return invalid();
+  return {
+    username: normalizeUsername(username),
+    password,
+    ...(setupToken === undefined ? {} : { setupToken: setupToken.trim() }),
+    ...(registrationMode === undefined ? {} : { registrationMode }),
+    ...(defaultQuotaBytes === undefined ? {} : { defaultQuotaBytes }),
+    ...(maxUsers === undefined ? {} : { maxUsers }),
+  };
+}
+
+export function parseAdminLoginRequest(value: unknown): AdminLoginRequest {
+  const fields = object(value);
+  exactFields(fields, ["username", "password"]);
+  const { username, password } = fields;
+  if (typeof username !== "string" || typeof password !== "string" || !username.trim() || !password || password.length > 256) {
+    return invalid();
+  }
+  return { username: normalizeUsername(username), password };
+}
+
+export function parseAdminSessionResponse(value: unknown): AdminSessionResponse {
+  const fields = object(value);
+  exactFields(fields, ["token", "username", "expiresAtMs"]);
+  const { token, username, expiresAtMs } = fields;
+  if (!isSecret(token) || typeof username !== "string" || !integer(expiresAtMs)) return invalid();
+  return { token, username, expiresAtMs };
+}
+
+export function parseAdminConfigResponse(value: unknown): AdminConfigResponse {
+  const fields = object(value);
+  exactFields(fields, ["adminConfigured", "adminUsername", "registrationMode", "defaultQuotaBytes", "maxUsers"]);
+  const { adminConfigured, adminUsername, registrationMode, defaultQuotaBytes, maxUsers } = fields;
+  if (typeof adminConfigured !== "boolean" || (adminUsername !== null && typeof adminUsername !== "string") ||
+      !isRegistrationMode(registrationMode) || !isQuotaBytes(defaultQuotaBytes) ||
+      (maxUsers !== null && !integer(maxUsers, 1))) {
+    return invalid();
+  }
+  return { adminConfigured, adminUsername, registrationMode, defaultQuotaBytes, maxUsers };
+}
+
+export function parseAdminUpdateConfigRequest(value: unknown): AdminUpdateConfigRequest {
+  const fields = object(value);
+  exactFields(fields, ["registrationMode", "defaultQuotaBytes", "maxUsers", "newPassword"]);
+  const { registrationMode, defaultQuotaBytes, maxUsers, newPassword } = fields;
+  if (registrationMode === undefined && defaultQuotaBytes === undefined && maxUsers === undefined && newPassword === undefined) {
+    return invalid();
+  }
+  if (registrationMode !== undefined && !isRegistrationMode(registrationMode)) return invalid();
+  if (defaultQuotaBytes !== undefined && !isQuotaBytes(defaultQuotaBytes)) return invalid();
+  if (maxUsers !== undefined && maxUsers !== null && (!integer(maxUsers, 1) || maxUsers > 100_000)) return invalid();
+  if (newPassword !== undefined && !isAdminPassword(newPassword)) return invalid();
+  return {
+    ...(registrationMode === undefined ? {} : { registrationMode }),
+    ...(defaultQuotaBytes === undefined ? {} : { defaultQuotaBytes }),
+    ...(maxUsers === undefined ? {} : { maxUsers }),
+    ...(newPassword === undefined ? {} : { newPassword }),
+  };
+}
+
 export function parseAdminInviteRequest(value: unknown): AdminInviteRequest {
   const fields = object(value);
   exactFields(fields, ["quotaBytes", "expiresInHours"]);
@@ -538,10 +633,25 @@ export function parseAdminInviteRequest(value: unknown): AdminInviteRequest {
 
 export function parseAdminInviteResponse(value: unknown): AdminInviteResponse {
   const fields = object(value);
-  exactFields(fields, ["inviteCode", "quotaBytes", "expiresAtMs"]);
-  const { inviteCode, quotaBytes, expiresAtMs } = fields;
-  if (!isSecret(inviteCode) || !isQuotaBytes(quotaBytes) || !integer(expiresAtMs)) return invalid();
-  return { inviteCode, quotaBytes, expiresAtMs };
+  exactFields(fields, ["inviteId", "inviteCode", "quotaBytes", "expiresAtMs"]);
+  const { inviteId, inviteCode, quotaBytes, expiresAtMs } = fields;
+  if (typeof inviteId !== "string" || !inviteId || !isSecret(inviteCode) || !isQuotaBytes(quotaBytes) || !integer(expiresAtMs)) return invalid();
+  return { inviteId, inviteCode, quotaBytes, expiresAtMs };
+}
+
+export function parseAdminInviteSummary(value: unknown): AdminInviteSummary {
+  const fields = object(value);
+  exactFields(fields, ["inviteId", "quotaBytes", "expiresAtMs", "createdAtMs"]);
+  const { inviteId, quotaBytes, expiresAtMs, createdAtMs } = fields;
+  if (typeof inviteId !== "string" || !inviteId || !isQuotaBytes(quotaBytes) || !integer(expiresAtMs) || !integer(createdAtMs)) return invalid();
+  return { inviteId, quotaBytes, expiresAtMs, createdAtMs };
+}
+
+export function parseAdminInvitesResponse(value: unknown): AdminInvitesResponse {
+  const fields = object(value);
+  exactFields(fields, ["invites"]);
+  if (!Array.isArray(fields.invites)) return invalid();
+  return { invites: Array.from(fields.invites, parseAdminInviteSummary) };
 }
 
 export function parseAdminUserSummary(value: unknown): AdminUserSummary {
@@ -596,14 +706,16 @@ export function parseUserSignupRequest(value: unknown): UserSignupRequest {
   } = fields;
   if (typeof username !== "string") return invalid();
   const normalized = normalizeUsername(username);
-  if (!isSecret(inviteCode) || !isUsername(normalized) || !isId(vaultId) || !base64url(keyProof) || keyProof.length !== 43 ||
+  const trimmedInvite = typeof inviteCode === "string" ? inviteCode.trim() : undefined;
+  if (inviteCode !== undefined && trimmedInvite !== "" && !isSecret(trimmedInvite)) return invalid();
+  if (!isUsername(normalized) || !isId(vaultId) || !base64url(keyProof) || keyProof.length !== 43 ||
       !isSalt(authSalt) || !isSecret(authSecret) || !isWrappedBlob(wrappedMasterKey) ||
       !isSalt(recoverySalt) || !isSecret(recoveryAuthSecret) || !isWrappedBlob(recoveryWrappedKey)) {
     return invalid();
   }
   if (deviceName !== undefined && !isDeviceName(deviceName)) return invalid();
   return {
-    inviteCode: inviteCode.trim(),
+    ...(trimmedInvite ? { inviteCode: trimmedInvite } : {}),
     username: normalized,
     vaultId,
     keyProof,

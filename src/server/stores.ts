@@ -1,6 +1,6 @@
 import type {
   ChangePage, ChangeQuery, CommitRequest, CommitResponse, Device, PageQuery,
-  SnapshotPage, VaultLimits, VaultSummary, VersionsPage,
+  RegistrationMode, SnapshotPage, VaultLimits, VaultSummary, VersionsPage,
 } from "../protocol/v1.ts";
 
 export type Awaitable<T> = T | Promise<T>;
@@ -47,10 +47,21 @@ export interface UserRecord {
 }
 
 export interface UserInviteRecord {
+  inviteId: string;
   verifier: string;
   quotaBytes: number;
   expiresAtMs: number;
   createdAtMs: number;
+}
+
+export interface ServerConfigRecord {
+  adminUsername: string | null;
+  adminSalt: string | null;
+  adminHash: string | null;
+  registrationMode: RegistrationMode;
+  defaultQuotaBytes: number;
+  maxUsers: number | null;
+  setupAtMs: number | null;
 }
 
 export interface VaultStore {
@@ -63,7 +74,29 @@ export interface VaultStore {
   setTenantDisabled?(disabled: boolean): Awaitable<void>;
   isTenantDisabled?(): Awaitable<boolean>;
   ownerVerifier?(): Awaitable<string>;
-  issueUserInvite?(verifier: string, quotaBytes: number, expiresAtMs: number, now: number): Awaitable<void>;
+  getServerConfig?(): Awaitable<ServerConfigRecord>;
+  setupAdmin?(record: {
+    username: string;
+    salt: string;
+    hash: string;
+    registrationMode: RegistrationMode;
+    defaultQuotaBytes: number;
+    maxUsers: number | null;
+    now: number;
+  }): Awaitable<ServerConfigRecord>;
+  updateServerConfig?(patch: {
+    registrationMode?: RegistrationMode;
+    defaultQuotaBytes?: number;
+    maxUsers?: number | null;
+    adminSalt?: string;
+    adminHash?: string;
+  }): Awaitable<ServerConfigRecord>;
+  createAdminSession?(tokenHash: string, expiresAtMs: number, now: number): Awaitable<void>;
+  verifyAdminSession?(tokenHash: string, now: number): Awaitable<boolean>;
+  deleteAdminSession?(tokenHash: string): Awaitable<void>;
+  issueUserInvite?(inviteId: string, verifier: string, quotaBytes: number, expiresAtMs: number, now: number): Awaitable<void>;
+  listUserInvites?(now: number): Awaitable<UserInviteRecord[]>;
+  revokeUserInvite?(inviteId: string): Awaitable<boolean>;
   consumeUserInvite?(verifier: string, now: number): Awaitable<{ quotaBytes: number }>;
   createUser?(record: UserRecord): Awaitable<void>;
   getUserByUsername?(username: string): Awaitable<UserRecord | null>;
