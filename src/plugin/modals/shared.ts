@@ -6,7 +6,11 @@ export function formatError(error: unknown): string {
   const raw = error instanceof Error ? error.message : "CloudSync could not complete the request";
   if (raw === "totp_required") return "2FA is enabled on this account. Enter your 6-digit authenticator code.";
   if (raw === "totp_invalid") return "Invalid or already-used 6-digit 2FA code. Wait for the next code and try again.";
-  if (raw === "unauthenticated") return "Incorrect password or credential.";
+  if (raw === "unauthenticated") return "Incorrect username or password.";
+  if (raw === "invitation_invalid") return "Invalid or expired invite code.";
+  if (raw === "name_conflict") return "That username is already taken.";
+  if (raw === "forbidden") return "Signups are closed on this server or this account is disabled.";
+  if (raw === "limit_exceeded") return "This server has reached its user or storage limit.";
   return raw;
 }
 

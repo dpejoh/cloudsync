@@ -1,6 +1,6 @@
 import { FileSystemAdapter, Notice, Platform, Plugin, TFile } from "obsidian";
 import {
-  ApiError, VaultApi, fetchAuthParams, fetchRecoveryKey, listAccountDevices, loginWithPassword,
+  ApiError, VaultApi, fetchAuthParams, fetchRecoveryKey, fetchServerInfo, listAccountDevices, loginWithPassword,
   recoverAccountPassword, redeemDevice, revokeAccountDevice, signupUser,
 } from "../client/api.ts";
 import { IntegrityError, VaultCrypto } from "../client/crypto.ts";
@@ -12,7 +12,7 @@ import { Reconciler } from "../client/reconcile.ts";
 import type { DeletedFileEntry, SyncProgress } from "../client/reconcile.ts";
 import type {
   AdminInviteResponse, AdminUpdateUserRequest, AdminUserSummary,
-  AuthParamsResponse, AuthTotpBeginResponse, Device,
+  AuthParamsResponse, AuthTotpBeginResponse, Device, ServerInfoResponse,
 } from "../protocol/v1.ts";
 import { isUsername, normalizeUsername } from "../protocol/validation.ts";
 import { ActivityLog } from "./activity-log.ts";
@@ -87,6 +87,7 @@ export default class CloudSyncPlugin extends Plugin {
   #bootstrapConflict = false;
   #notifiedConflicts = new Set<string>();
   #statusListeners = new Set<() => void>();
+  #pendingJoin: { origin: string; invite?: string } | null = null;
   readonly #cursors: CursorPresenceController;
 
   constructor(app: Plugin["app"], manifest: Plugin["manifest"]) {
@@ -207,6 +208,17 @@ export default class CloudSyncPlugin extends Plugin {
     } });
     this.addCommand({ id: "activity-log", name: "View sync activity log", callback: () => new SyncLogModal(this.app, this).open() });
     this.addRibbonIcon("refresh-cw", "CloudSync status", () => this.#openPrimaryModal());
+    this.registerObsidianProtocolHandler("cloudsync-join", (params) => {
+      const origin = (params.url ?? "").trim();
+      const invite = (params.invite ?? "").trim();
+      if (!origin) return;
+      this.#pendingJoin = { origin, ...(invite ? { invite } : {}) };
+      const appWithSettings = this.app as unknown as {
+        setting?: { open(): void; openTabById(id: string): void };
+      };
+      appWithSettings.setting?.open();
+      appWithSettings.setting?.openTabById(this.manifest.id);
+    });
     this.registerEditorExtension(createLiveCursorExtension((view, pos, docChanged) => this.#cursors.onEditorUpdate(view, pos, docChanged)));
     this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.#cursors.onActiveLeafChange()));
 
@@ -618,9 +630,20 @@ export default class CloudSyncPlugin extends Plugin {
     return fetchAuthParams(origin, defaultObsidianTransport, username);
   }
 
+  consumePendingJoin(): { origin: string; invite?: string } | null {
+    const next = this.#pendingJoin;
+    this.#pendingJoin = null;
+    return next;
+  }
+
+  async getServerInfo(rawOrigin: string): Promise<ServerInfoResponse> {
+    const origin = serviceOrigin(rawOrigin);
+    return await fetchServerInfo(origin, defaultObsidianTransport);
+  }
+
   async signupAndActivate(input: {
     origin: string;
-    inviteCode: string;
+    inviteCode?: string;
     username: string;
     password: string;
     deviceName?: string;
@@ -640,10 +663,7 @@ export default class CloudSyncPlugin extends Plugin {
       if (input.password.length < 12) {
         throw new Error("Choose an account password of at least 12 characters");
       }
-      const inviteCode = input.inviteCode.trim();
-      if (!inviteCode) {
-        throw new Error("Enter the account invite code from your server admin");
-      }
+      const inviteCode = input.inviteCode?.trim() || undefined;
       const deviceName = (input.deviceName ?? "").trim() || defaultDeviceName();
       const vaultId = crypto.randomUUID();
       const { recoveryCode, setup } = await prepareAccountSetup(masterKey, vaultId, input.password);
@@ -654,7 +674,7 @@ export default class CloudSyncPlugin extends Plugin {
       const verifier = await VaultCrypto.importKey(vaultId, masterKey, paths);
       const keyProof = await verifier.bootstrapProof();
       const signup = await signupUser(origin, {
-        inviteCode,
+        ...(inviteCode ? { inviteCode } : {}),
         username,
         vaultId,
         keyProof,
@@ -705,17 +725,20 @@ export default class CloudSyncPlugin extends Plugin {
     try {
       const origin = serviceOrigin(input.origin);
       const rawUsername = input.username?.trim();
-      const username = rawUsername ? normalizeUsername(rawUsername) : undefined;
-      if (username !== undefined && !isUsername(username)) {
-        throw new Error("Enter a valid username (or leave blank for a single-user server)");
+      if (!rawUsername) {
+        throw new Error("Enter your username");
+      }
+      const username = normalizeUsername(rawUsername);
+      if (!isUsername(username)) {
+        throw new Error("Enter a valid username");
       }
       const deviceName = (input.deviceName ?? "").trim() || defaultDeviceName();
       const params = await fetchAuthParams(origin, defaultObsidianTransport, username);
       if (!params.configured || !params.authSalt) {
-        throw new Error("Password login is not enabled on this server yet. Enable it from an already-connected device or set up with an invitation.");
+        throw new Error("Incorrect username or password.");
       }
       if (params.totpRequired && !input.totpCode?.trim()) {
-        throw new Error("Enter your 6-digit 2FA code");
+        throw new Error("totp_required");
       }
       const { authSecret, wrapKey } = await deriveAccountKeys(input.password, params.authSalt);
       const login = await loginWithPassword(origin, {
@@ -757,9 +780,12 @@ export default class CloudSyncPlugin extends Plugin {
     try {
       const origin = serviceOrigin(input.origin);
       const rawUsername = input.username?.trim();
-      const username = rawUsername ? normalizeUsername(rawUsername) : undefined;
-      if (username !== undefined && !isUsername(username)) {
-        throw new Error("Enter a valid username (or leave blank for a single-user server)");
+      if (!rawUsername) {
+        throw new Error("Enter your username");
+      }
+      const username = normalizeUsername(rawUsername);
+      if (!isUsername(username)) {
+        throw new Error("Enter a valid username");
       }
       validatePassphrase(input.newPassword);
       const deviceName = (input.deviceName ?? "").trim() || defaultDeviceName();

@@ -587,10 +587,9 @@ export class RecoverAccountModal extends Modal {
     let stayUnlocked = true;
     const errorEl = contentEl.createEl("p", { cls: "cs-error" });
 
-    new Setting(contentEl).setName("Service URL").addText((t) => t.setPlaceholder("https://sync.example.com").setValue(origin).onChange((v) => { origin = v; }));
+    new Setting(contentEl).setName("Server URL").addText((t) => t.setPlaceholder("https://sync.example.com").setValue(origin).onChange((v) => { origin = v; }));
     new Setting(contentEl)
       .setName("Username")
-      .setDesc("Leave blank for a single-user server.")
       .addText((t) => t.setPlaceholder("alice").setValue(username).onChange((v) => { username = v; }));
     new Setting(contentEl)
       .setName("Emergency recovery code")

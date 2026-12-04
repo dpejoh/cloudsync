@@ -8,8 +8,8 @@ import {
   isId, isSecret, isUsername, normalizeUsername, parseAdminInviteResponse, parseAdminUserSummary,
   parseAdminUsersResponse, parseAuthLoginResponse, parseAuthParamsResponse, parseAuthRecoveryKeyResponse,
   parseAuthTotpBeginResponse, parseChangePage, parseCommitResponse, parseDevicesResponse,
-  parseErrorResponse, parseInvitationResponse, parseLimits, parseRedeemResponse, parseSnapshotPage,
-  parseUserSignupResponse, parseVaultSummary, parseVaultsResponse, parseVersionsPage,
+  parseErrorResponse, parseInvitationResponse, parseLimits, parseRedeemResponse, parseServerInfoResponse,
+  parseSnapshotPage, parseUserSignupResponse, parseVaultSummary, parseVaultsResponse, parseVersionsPage,
 } from "../protocol/validation.ts";
 import { IntegrityError } from "./crypto.ts";
 
@@ -125,6 +125,10 @@ async function sendPublicJson<T>(
   } catch (cause) {
     throw new IntegrityError("Invalid response from vault service", cause);
   }
+}
+
+export function fetchServerInfo(origin: string, transport?: VaultTransport) {
+  return sendPublicJson(origin, endpoints.serverInfo, parseServerInfoResponse, { method: "GET" }, transport);
 }
 
 export function signupUser(origin: string, request: UserSignupRequest, transport?: VaultTransport) {

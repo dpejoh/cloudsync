@@ -1,16 +1,14 @@
 import { App, Notice, PluginSettingTab, Setting, SettingGroup } from "obsidian";
+import type { RegistrationMode } from "../protocol/v1.ts";
 import type CloudSyncPlugin from "./main.ts";
 import {
   ChangePasswordModal, DevicesModal, DisableTotpModal, EnableAccountModal,
   RecoverAccountModal, RecoveryCodeModal, TotpSetupModal, VaultBindModal,
 } from "./modals/account.ts";
-import { ServerAdminModal } from "./modals/admin.ts";
 import {
   DeletedFilesModal, ExcludedFoldersModal, IssuesModal, SyncLogModal, VaultHealthModal, VersionsModal,
 } from "./modals/history.ts";
-import {
-  DisconnectModal, ExportKitModal, GeneratePairingModal, OwnerCredentialModal,
-} from "./modals/pairing.ts";
+import { DisconnectModal, ExportKitModal } from "./modals/pairing.ts";
 import { formatBytes, formatError } from "./modals/shared.ts";
 
 interface GroupBuilder {
@@ -93,188 +91,207 @@ export class CloudSyncSettings extends PluginSettingTab {
   }
 
   #renderSetup(containerEl: HTMLElement): void {
-    let mode: "login" | "signup" | "pair" | "existing" | "new" = "login";
-    let pairCode = "";
-    let origin = "";
+    const pendingJoin = this.#plugin.consumePendingJoin();
+    let view: "login" | "totp" | "signup" = pendingJoin ? "signup" : "login";
+    let origin = pendingJoin?.origin ?? "";
     let username = "";
-    let invitation = "";
-    let kit = "";
-    let passphrase = "";
+    let password = "";
+    let confirmPassword = "";
+    let inviteCode = pendingJoin?.invite ?? "";
     let totpCode = "";
-    let deviceName = this.#plugin.defaultDeviceName;
-    let stayUnlocked = true;
-    let ownerCredential = "";
+    let registrationMode: RegistrationMode | null = null;
+    let lastCheckedOrigin = "";
 
     const body = containerEl.createDiv();
+
+    const checkServerMode = () => {
+      const trimmed = origin.trim();
+      if (!trimmed || trimmed === lastCheckedOrigin) return;
+      lastCheckedOrigin = trimmed;
+      void this.#plugin.getServerInfo(trimmed).then((info) => {
+        if (origin.trim() !== trimmed) return;
+        if (registrationMode !== info.registrationMode) {
+          registrationMode = info.registrationMode;
+          if (view === "signup") renderForm();
+        }
+      }, () => {
+        // Ignore transient network or partial-URL errors while typing
+      });
+    };
 
     const renderForm = () => {
       body.empty();
       const errorEl = body.createEl("p", { cls: "cs-error" });
-      const group = createSection(body, "Connect to CloudSync");
 
-      group.addSetting((s) => {
-        s.setName("Connection method")
-          .setDesc("Sign in with username/password, create an account with an invite, paste a pairing code, or set up a server.")
-          .addDropdown((dd) => {
-            dd.addOption("login", "Sign in (Password + 2FA)")
-              .addOption("signup", "Create account (Invite code)")
-              .addOption("pair", "1-click pairing code")
-              .addOption("existing", "Recovery kit & invitation")
-              .addOption("new", "First-time server setup")
-              .setValue(mode)
-              .onChange((v) => {
-                mode = v as typeof mode;
-                renderForm();
-              });
-          });
-      });
-
-      if (mode === "login") {
-        group
-          .addSetting((s) => s.setName("Service URL").setDesc("HTTPS origin of your VPS or Cloudflare Worker.")
-            .addText((t) => t.setPlaceholder("https://sync.example.com").setValue(origin).onChange((v) => { origin = v; })))
-          .addSetting((s) => s.setName("Username").setDesc("Account username on a multi-user server (leave blank for single-user).")
-            .addText((t) => t.setPlaceholder("alice").setValue(username).onChange((v) => { username = v; })))
-          .addSetting((s) => s.setName("Account password").setDesc("Decrypts your vault key locally. Never leaves this device.")
-            .addText((t) => { t.inputEl.type = "password"; t.setValue(passphrase).onChange((v) => { passphrase = v; }); }))
-          .addSetting((s) => s.setName("6-digit 2FA code").setDesc("Optional unless 2FA is enabled on your account.")
-            .addText((t) => t.setPlaceholder("123456").setValue(totpCode).onChange((v) => { totpCode = v; })));
-      } else if (mode === "signup") {
-        group
-          .addSetting((s) => s.setName("Service URL").setDesc("HTTPS origin of the CloudSync server.")
-            .addText((t) => t.setPlaceholder("https://sync.example.com").setValue(origin).onChange((v) => { origin = v; })))
-          .addSetting((s) => s.setName("Invite code").setDesc("Single-use account invite code from the server admin.")
-            .addText((t) => t.setPlaceholder("Paste invite code").setValue(invitation).onChange((v) => { invitation = v; })))
-          .addSetting((s) => s.setName("Username").setDesc("3-32 lowercase letters, digits, ., _, or -.")
-            .addText((t) => t.setPlaceholder("alice").setValue(username).onChange((v) => { username = v; })))
-          .addSetting((s) => s.setName("Account password").setDesc("Minimum 12 characters. Encrypts your vault end-to-end.")
-            .addText((t) => { t.inputEl.type = "password"; t.setValue(passphrase).onChange((v) => { passphrase = v; }); }));
-      } else if (mode === "pair") {
-        group.addSetting((s) => s.setName("Pairing code").setDesc("Paste the cloudsync-pair-v1... code from your other device.")
-          .addText((t) => t.setPlaceholder("cloudsync-pair-v1...").setValue(pairCode).onChange((v) => { pairCode = v; })));
-      } else {
-        group
-          .addSetting((s) => s.setName("Service URL").setDesc("HTTPS origin of your VPS or Cloudflare Worker.")
-            .addText((t) => t.setPlaceholder("https://sync.example.com").setValue(origin).onChange((v) => { origin = v; })))
-          .addSetting((s) => s.setName("Enrollment invitation").setDesc("Single-use invitation token.")
-            .addText((t) => t.setPlaceholder("Paste invitation token").setValue(invitation).onChange((v) => { invitation = v; })));
-        if (mode === "existing") {
-          group
-            .addSetting((s) => s.setName("Username").setDesc("Account username on a multi-user server (leave blank for single-user).")
-              .addText((t) => t.setPlaceholder("alice").setValue(username).onChange((v) => { username = v; })))
-            .addSetting((s) => s.setName("Recovery kit").setDesc("Paste your cloudsync-recovery-v1... kit.")
-              .addText((t) => t.setPlaceholder("cloudsync-recovery-v1...").setValue(kit).onChange((v) => { kit = v; })));
-        }
-      }
-
-      group.addSetting((s) => s.setName("Device name").setDesc("Friendly name shown in your connected devices list.")
-        .addText((t) => t.setValue(deviceName).onChange((v) => { deviceName = v; })));
-
-      if (mode !== "login" && mode !== "signup") {
-        group.addSetting((s) => s.setName("Passphrase")
-          .setDesc(mode === "new" ? "Minimum 12 characters." : "Unlocks the recovery kit and this device.")
-          .addText((t) => { t.inputEl.type = "password"; t.setValue(passphrase).onChange((v) => { passphrase = v; }); }));
-      }
-
-      group.addSetting((s) => s.setName("Stay unlocked on this device")
-        .setDesc(this.#plugin.osKeychainAvailable
-          ? "Uses your OS keychain to keep this vault unlocked across restarts."
-          : "Stores the unlocked key in device-local app storage outside your vault.")
-        .addToggle((t) => t.setValue(stayUnlocked).onChange((v) => { stayUnlocked = v; })));
-
-      if (mode === "new") {
-        group.addSetting((s) => s.setName("Owner credential (optional)")
-          .setDesc("Save encrypted with your passphrase to pair future devices via QR from Obsidian.")
-          .addText((t) => { t.inputEl.type = "password"; t.setValue(ownerCredential).onChange((v) => { ownerCredential = v; }); }));
-      }
-
-      group.addSetting((s) => {
-        if (mode === "login") {
-          s.addButton((btn) => btn.setButtonText("Forgot password?").onClick(() => {
-            new RecoverAccountModal(this.app, this.#plugin, origin, username, () => this.display()).open();
-          }));
-        }
-        const ctaLabel = mode === "login"
-          ? "Sign in"
-          : mode === "signup"
-            ? "Create account"
-            : mode === "new"
-              ? "Create vault & enroll"
-              : "Continue";
-        s.addButton((btn) => btn.setButtonText(ctaLabel).setCta().onClick(() => {
+      if (view === "totp") {
+        const submitTotp = () => {
           errorEl.textContent = "";
-          if (mode === "login") {
-            void this.#plugin.inspectLoginForBind({
-              origin,
-              ...(username.trim() ? { username: username.trim() } : {}),
-              password: passphrase,
-              ...(totpCode.trim() ? { totpCode: totpCode.trim() } : {}),
-              deviceName,
-              stayUnlocked,
-            }).then((pending) => {
-              new VaultBindModal(this.app, pending, () => this.display()).open();
-            }, (error: unknown) => { errorEl.textContent = formatError(error); });
+          if (!totpCode.trim()) {
+            errorEl.textContent = "Enter your 6-digit authenticator code.";
             return;
           }
-          if (mode === "signup") {
-            void this.#plugin.signupAndActivate({
-              origin,
-              inviteCode: invitation,
-              username,
-              password: passphrase,
-              deviceName,
-              stayUnlocked,
-            }).then((res) => {
-              new Notice(`Signed up! Storage quota: ${formatBytes(res.quotaBytes)}`);
-              new RecoveryCodeModal(this.app, this.#plugin, res.recoveryCode, true, () => this.display()).open();
-            }, (error: unknown) => { errorEl.textContent = formatError(error); });
-            return;
-          }
-          if (mode === "new") {
-            void this.#plugin.enroll({
-              origin, invitation, passphrase, kit: null, deviceName, stayUnlocked, ownerCredential,
-            }).then(() => {
-              new Notice("Device enrolled. Save your recovery kit to start syncing.");
-              this.display();
-            }, (error: unknown) => { errorEl.textContent = formatError(error); });
-            return;
-          }
-          try {
-            let targetOrigin = origin;
-            let targetInvitation = invitation;
-            let targetKit = kit;
-            let targetUsername = username.trim() || undefined;
-            let preferredVaultId: string | undefined;
-            if (mode === "pair") {
-              const parsed = this.#plugin.parsePairingCode(pairCode);
-              targetOrigin = parsed.origin;
-              targetInvitation = parsed.invitation;
-              targetKit = parsed.recoveryKit;
-              preferredVaultId = parsed.vaultId;
-              targetUsername = parsed.username;
-            }
-            void this.#plugin.inspectExistingForBind({
-              origin: targetOrigin,
-              invitation: targetInvitation,
-              passphrase,
-              kit: targetKit,
-              deviceName,
-              stayUnlocked,
-              ...(targetUsername ? { username: targetUsername } : {}),
-              ...(preferredVaultId ? { preferredVaultId } : {}),
-            }).then((pending) => {
-              new VaultBindModal(this.app, pending, () => this.display()).open();
-            }, (error: unknown) => { errorEl.textContent = formatError(error); });
-          } catch (error) {
+          void this.#plugin.inspectLoginForBind({
+            origin,
+            username,
+            password,
+            totpCode: totpCode.trim(),
+            stayUnlocked: true,
+          }).then((pending) => {
+            new VaultBindModal(this.app, pending, () => this.display()).open();
+          }, (error: unknown) => {
             errorEl.textContent = formatError(error);
-          }
-        }));
-      });
+          });
+        };
+
+        createSection(body, "Two-factor authentication")
+          .addSetting((s) => s.setName("6-digit verification code")
+            .setDesc(`Enter the code from your authenticator app for @${username.trim().toLowerCase()}.`)
+            .addText((t) => {
+              t.setPlaceholder("123456").setValue(totpCode).onChange((v) => { totpCode = v; });
+              t.inputEl.addEventListener("keydown", (event) => {
+                if (event.key === "Enter") { event.preventDefault(); submitTotp(); }
+              });
+              setTimeout(() => t.inputEl.focus(), 10);
+            }))
+          .addSetting((s) => {
+            s.addButton((btn) => btn.setButtonText("Back").onClick(() => {
+              totpCode = "";
+              view = "login";
+              renderForm();
+            }));
+            s.addButton((btn) => btn.setButtonText("Verify & sign in").setCta().onClick(submitTotp));
+          });
+        body.appendChild(errorEl);
+        return;
+      }
+
+      if (view === "login") {
+        const submitLogin = () => {
+          errorEl.textContent = "";
+          void this.#plugin.inspectLoginForBind({
+            origin,
+            username,
+            password,
+            stayUnlocked: true,
+          }).then((pending) => {
+            new VaultBindModal(this.app, pending, () => this.display()).open();
+          }, (error: unknown) => {
+            if (error instanceof Error && error.message === "totp_required") {
+              totpCode = "";
+              view = "totp";
+              renderForm();
+              return;
+            }
+            errorEl.textContent = formatError(error);
+          });
+        };
+
+        createSection(body, "Sign in to CloudSync")
+          .addSetting((s) => s.setName("Server URL")
+            .setDesc("HTTPS address of your CloudSync server.")
+            .addText((t) => t.setPlaceholder("https://sync.example.com").setValue(origin).onChange((v) => { origin = v; })))
+          .addSetting((s) => s.setName("Username")
+            .addText((t) => t.setPlaceholder("alice").setValue(username).onChange((v) => { username = v; })))
+          .addSetting((s) => s.setName("Password")
+            .setDesc("Decrypts your vault locally. Never leaves this device.")
+            .addText((t) => {
+              t.inputEl.type = "password";
+              t.setValue(password).onChange((v) => { password = v; });
+              t.inputEl.addEventListener("keydown", (event) => {
+                if (event.key === "Enter") { event.preventDefault(); submitLogin(); }
+              });
+            }))
+          .addSetting((s) => {
+            s.addButton((btn) => btn.setButtonText("Forgot password?").onClick(() => {
+              new RecoverAccountModal(this.app, this.#plugin, origin, username, () => this.display()).open();
+            }));
+            s.addButton((btn) => btn.setButtonText("Sign in").setCta().onClick(submitLogin));
+          })
+          .addSetting((s) => s.setName("Don't have an account?")
+            .setDesc("Create an account on your CloudSync server.")
+            .addButton((btn) => btn.setButtonText("Create account").onClick(() => {
+              view = "signup";
+              renderForm();
+              checkServerMode();
+            })));
+        body.appendChild(errorEl);
+        return;
+      }
+
+      const submitSignup = () => {
+        errorEl.textContent = "";
+        if (password !== confirmPassword) {
+          errorEl.textContent = "Passwords do not match.";
+          return;
+        }
+        if (registrationMode === "closed") {
+          errorEl.textContent = "This server is currently closed to new signups.";
+          return;
+        }
+        if (registrationMode !== "open" && !inviteCode.trim()) {
+          errorEl.textContent = "Enter the invite code from your server admin.";
+          return;
+        }
+        void this.#plugin.signupAndActivate({
+          origin,
+          ...(inviteCode.trim() ? { inviteCode: inviteCode.trim() } : {}),
+          username,
+          password,
+          stayUnlocked: true,
+        }).then((res) => {
+          new Notice(`Account created! Storage quota: ${formatBytes(res.quotaBytes)}`);
+          new RecoveryCodeModal(this.app, this.#plugin, res.recoveryCode, true, () => this.display()).open();
+        }, (error: unknown) => {
+          errorEl.textContent = formatError(error);
+        });
+      };
+
+      const group = createSection(body, "Create a CloudSync account")
+        .addSetting((s) => s.setName("Server URL")
+          .setDesc(registrationMode === "open"
+            ? "Open registration is enabled on this server."
+            : registrationMode === "closed"
+              ? "This server is currently closed to new signups."
+              : "HTTPS address of your CloudSync server.")
+          .addText((t) => {
+            t.setPlaceholder("https://sync.example.com").setValue(origin).onChange((v) => { origin = v; });
+            t.inputEl.addEventListener("blur", checkServerMode);
+          }));
+
+      if (registrationMode !== "open" && registrationMode !== "closed") {
+        group.addSetting((s) => s.setName("Invite code")
+          .setDesc("Single-use code from the server admin console.")
+          .addText((t) => t.setPlaceholder("Paste invite code").setValue(inviteCode).onChange((v) => { inviteCode = v; })));
+      }
+
+      group
+        .addSetting((s) => s.setName("Username")
+          .setDesc("3-32 lowercase letters, digits, ., _, or -.")
+          .addText((t) => t.setPlaceholder("alice").setValue(username).onChange((v) => { username = v; })))
+        .addSetting((s) => s.setName("Password")
+          .setDesc("Minimum 12 characters. Encrypts your notes end-to-end.")
+          .addText((t) => { t.inputEl.type = "password"; t.setValue(password).onChange((v) => { password = v; }); }))
+        .addSetting((s) => s.setName("Confirm password")
+          .addText((t) => {
+            t.inputEl.type = "password";
+            t.setValue(confirmPassword).onChange((v) => { confirmPassword = v; });
+            t.inputEl.addEventListener("keydown", (event) => {
+              if (event.key === "Enter") { event.preventDefault(); submitSignup(); }
+            });
+          }))
+        .addSetting((s) => {
+          s.addButton((btn) => btn.setButtonText("Back to sign in").onClick(() => {
+            view = "login";
+            renderForm();
+          }));
+          s.addButton((btn) => btn.setButtonText("Create account").setCta().onClick(submitSignup));
+        });
 
       body.appendChild(errorEl);
     };
 
     renderForm();
+    if (view === "signup" && origin.trim()) checkServerMode();
   }
 
   #renderScopeMismatch(containerEl: HTMLElement): void {
@@ -639,34 +656,12 @@ export class CloudSyncSettings extends PluginSettingTab {
         .setDesc("Sync .obsidian/plugins/*/data.json for your other plugins. Workspaces, binaries, and CloudSync credentials are never synced.")
         .addToggle((t) => t.setValue(Boolean(configSync.pluginSettings)).onChange((v) => { configSync.pluginSettings = v; saveConfig(); })));
 
-    // 5. Pairing & Advanced
-    const hasOwner = this.#plugin.hasOwnerCredential;
-    createSection(containerEl, "Pairing & Advanced")
-      .addSetting((s) => s.setName("Pair a new device (QR)")
-        .setDesc("Generate a 1-click QR pairing code for another device or vault.")
-        .addButton((btn) => btn.setButtonText("Pair").onClick(() => {
-          new GeneratePairingModal(this.app, this.#plugin).open();
-        })))
-      .addSetting((s) => s.setName("Owner credential")
-        .setDesc(hasOwner ? "Saved encrypted with your passphrase." : "Not saved on this device.")
-        .addButton((btn) => {
-          if (hasOwner) {
-            btn.setButtonText("Remove").setWarning().onClick(() => {
-              void this.#plugin.removeOwnerCredential().then(() => {
-                new Notice("Saved owner credential removed");
-                this.display();
-              });
-            });
-          } else {
-            btn.setButtonText("Save").onClick(() => {
-              new OwnerCredentialModal(this.app, this.#plugin, () => this.display()).open();
-            });
-          }
-        }))
-      .addSetting((s) => s.setName("Server admin (Users & invites)")
-        .setDesc("Issue account invites, manage hosted users and quotas, or claim an admin username.")
-        .addButton((btn) => btn.setButtonText("Manage").onClick(() => {
-          new ServerAdminModal(this.app, this.#plugin, () => this.display()).open();
+    // 5. Connection
+    createSection(containerEl, "Connection")
+      .addSetting((s) => s.setName("Server web console")
+        .setDesc(`Manage users, invites, and quotas in your browser at ${info.origin}.`)
+        .addButton((btn) => btn.setButtonText("Open").onClick(() => {
+          window.open(info.origin, "_blank", "noopener");
         })))
       .addSetting((s) => s.setName("Disconnect this device")
         .setDesc("Remove CloudSync from this local vault without deleting local notes or remote history.")
