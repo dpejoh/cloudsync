@@ -80,6 +80,7 @@ async function main(): Promise<void> {
     primaryBlobs: stores.blobs,
     ...(limits ? { limits } : {}),
     ...(requestsPerMinute === undefined ? {} : { requestsPerMinute }),
+    ...(process.env.CLOUDSYNC_SETUP_TOKEN ? { setupToken: process.env.CLOUDSYNC_SETUP_TOKEN } : {}),
   });
   const server = createHttpServer(manager, allowedOrigins, new NodeMetrics(stores.vault, directory), trustProxy, manager);
   let collecting: Promise<void> | undefined;

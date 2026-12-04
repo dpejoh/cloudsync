@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { endpoints } from "../../src/protocol/v1.ts";
 import type {
-  AdminInviteResponse, AdminUpdateUserRequest, AdminUserSummary,
+  AdminUpdateUserRequest, AdminUserSummary,
   UserSignupRequest, UserSignupResponse, VaultSummary,
 } from "../../src/protocol/v1.ts";
 import { ProtocolError, isId, isUsername, normalizeUsername } from "../../src/protocol/validation.ts";
@@ -9,6 +9,7 @@ import { digest, newSecret } from "../../src/server/crypto.ts";
 import { ProtocolService, fakeAuthParams } from "../../src/server/service.ts";
 import type { AdminUserHooks, CommitNotification, VaultRegistryHooks } from "../../src/server/service.ts";
 import type { Authority } from "../../src/server/stores.ts";
+import { renderServerWebUi } from "../../src/server/web-ui.ts";
 import { DurableObjectVaultStore } from "./do-vault.ts";
 import { R2BlobStore } from "./r2-blobs.ts";
 
@@ -32,6 +33,7 @@ export interface Env {
   VAULT: DurableObjectNamespace<CloudSyncVault>;
   BLOBS: R2Bucket;
   OWNER_CREDENTIAL_VERIFIER?: string;
+  CLOUDSYNC_SETUP_TOKEN?: string;
   CLOUDSYNC_ALLOWED_ORIGINS?: string;
   CLOUDSYNC_QUOTA_BYTES?: string;
   CLOUDSYNC_REQUESTS_PER_MINUTE?: string;
@@ -143,10 +145,9 @@ export class CloudSyncVault extends DurableObject<Env> {
     const users: AdminUserHooks | undefined = primaryDo === null && tenantUserId === null
       ? {
           listUsers: () => this.#listUsers(),
-          issueUserInvite: (quotaBytes, expiresAtMs, now) => this.#issueUserInvite(quotaBytes, expiresAtMs, now),
           updateUser: (username, patch, now) => this.#updateUser(username, patch, now),
           claimPrimaryUsername: (username, now) => this.#claimPrimaryUsername(username, now),
-          signupUser: (request, now) => this.#signupUser(request, now),
+          signupUser: (request, quotaBytes, now) => this.#signupUser(request, quotaBytes, now),
         }
       : undefined;
     const authenticateExternal = primaryDo !== null
@@ -192,6 +193,7 @@ export class CloudSyncVault extends DurableObject<Env> {
       },
       ...(registry ? { registry } : {}),
       ...(users ? { users } : {}),
+      ...(this.env.CLOUDSYNC_SETUP_TOKEN ? { setupToken: this.env.CLOUDSYNC_SETUP_TOKEN } : {}),
       ...(authenticateExternal ? { authenticateExternal } : {}),
       ...(requestsPerMinute !== undefined && Number.isSafeInteger(requestsPerMinute) && requestsPerMinute > 0 ? { requestsPerMinute } : {}),
     });
@@ -211,12 +213,6 @@ export class CloudSyncVault extends DurableObject<Env> {
       usedBytes: vaults.reduce((sum, v) => sum + v.blobBytes, 0),
       vaultCount: vaults.length,
     };
-  }
-
-  async #issueUserInvite(quotaBytes: number, expiresAtMs: number, now: number): Promise<AdminInviteResponse> {
-    const inviteCode = newSecret();
-    this.#vault.issueUserInvite(await digest(inviteCode), quotaBytes, expiresAtMs, now);
-    return { inviteCode, quotaBytes, expiresAtMs };
   }
 
   async #listUsers(): Promise<AdminUserSummary[]> {
@@ -306,11 +302,7 @@ export class CloudSyncVault extends DurableObject<Env> {
     };
   }
 
-  async #signupUser(request: UserSignupRequest, now: number): Promise<UserSignupResponse> {
-    if (this.#vault.getUserByUsername(request.username) !== null) {
-      throw new ProtocolError("name_conflict");
-    }
-    const { quotaBytes } = this.#vault.consumeUserInvite(await digest(request.inviteCode), now);
+  async #signupUser(request: UserSignupRequest, quotaBytes: number, now: number): Promise<UserSignupResponse> {
     const userId = crypto.randomUUID();
     const targetDo = tenantDoName(this.#doName, userId);
     const stub = this.env.VAULT.get(this.env.VAULT.idFromName(targetDo));
@@ -797,6 +789,10 @@ export default {
     if (url.pathname.startsWith("/__internal/")) {
       return new Response(null, { status: 404 });
     }
+    if (request.method === "GET") {
+      const webUi = renderServerWebUi(url.pathname);
+      if (webUi) return webUi;
+    }
     const isTestControl = env.CLOUDSYNC_TEST_MODE === "1" && url.pathname.startsWith("/__test/");
     if (!isTestControl && url.pathname !== "/readyz" && !url.pathname.startsWith("/v1/")) {
       return new Response(null, { status: 404 });
@@ -804,7 +800,7 @@ export default {
     const origins = parseOrigins(env.CLOUDSYNC_ALLOWED_ORIGINS);
     const origin = request.headers.get("origin");
     if (url.pathname.startsWith("/v1/")) {
-      if (origin !== null && !origins.has(origin)) {
+      if (origin !== null && origin !== url.origin && !origins.has(origin)) {
         return withCors(Response.json({ error: "forbidden" }, { status: 403 }), null);
       }
       if (request.method === "OPTIONS" && origin !== null) {

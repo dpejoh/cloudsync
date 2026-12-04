@@ -115,7 +115,9 @@ export function createHttpServer(
       if (new URL(request.url).pathname.startsWith("/v1/")) {
         outgoing.setHeader("vary", "Origin");
         const origin = request.headers.get("origin");
-        if (origin !== null && !origins.has(origin)) {
+        const host = request.headers.get("host");
+        const isSameOrigin = origin !== null && host !== null && (origin === `https://${host}` || origin === `http://${host}`);
+        if (origin !== null && !isSameOrigin && !origins.has(origin)) {
           await writeResponse(outgoing, Response.json({ error: "forbidden" }, { status: 403 }));
           return;
         }

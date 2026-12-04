@@ -1,18 +1,19 @@
 import { endpoints, errorStatus, protocolDefaults } from "../protocol/v1.ts";
 import type {
-  AdminInviteResponse, AdminUpdateUserRequest, AdminUserSummary, AuthParamsResponse,
+  AdminUpdateUserRequest, AdminUserSummary, AuthParamsResponse,
   ErrorCode, ErrorResponse, UserSignupRequest, UserSignupResponse, VaultSummary,
 } from "../protocol/v1.ts";
 import { formatOtpAuthUri, generateTotpSecret, verifyTotpCode } from "../protocol/totp.ts";
 import {
-  ProtocolError, canonicalCommit, defaultUserInviteHours, defaultUserQuotaBytes, isId, isSecret, isUsername,
-  normalizeUsername, parseAdminClaimUsernameRequest, parseAdminInviteRequest, parseAdminUpdateUserRequest,
+  ProtocolError, canonicalCommit, defaultUserInviteHours, isId, isSecret, isUsername,
+  normalizeUsername, parseAdminClaimUsernameRequest, parseAdminInviteRequest, parseAdminLoginRequest,
+  parseAdminSetupRequest, parseAdminUpdateConfigRequest, parseAdminUpdateUserRequest,
   parseAuthCredentialRequest, parseAuthLoginRequest, parseAuthPasswordRequest, parseAuthRecoverRequest,
   parseAuthRecoveryKeyRequest, parseAuthSetupRequest, parseAuthTotpConfirmRequest, parseAuthTotpDisableRequest,
   parseCommitRequest, parseConfirmKeyRequest, parseCreateVaultRequest, parsePageQuery, parseRedeemRequest,
   parseUpdateVaultRequest, parseUserSignupRequest,
 } from "../protocol/validation.ts";
-import { digest, newSecret } from "./crypto.ts";
+import { digest, hashAdminPassword, newSecret, verifyAdminPassword } from "./crypto.ts";
 import type { AccountRecord, Authority, BlobStore, VaultStore } from "./stores.ts";
 
 const commitBodyLimit = 64 * 1024;
@@ -124,10 +125,9 @@ export interface VaultRegistryHooks {
 
 export interface AdminUserHooks {
   listUsers(): Promise<AdminUserSummary[]>;
-  issueUserInvite(quotaBytes: number, expiresAtMs: number, now: number): Promise<AdminInviteResponse>;
   updateUser(username: string, patch: AdminUpdateUserRequest, now: number): Promise<AdminUserSummary>;
   claimPrimaryUsername(username: string, now: number): Promise<AdminUserSummary>;
-  signupUser(request: UserSignupRequest, now: number): Promise<UserSignupResponse>;
+  signupUser(request: UserSignupRequest, quotaBytes: number, now: number): Promise<UserSignupResponse>;
 }
 
 export interface ServiceOptions {
@@ -140,8 +140,11 @@ export interface ServiceOptions {
   onRevoke?: (deviceId: string) => void;
   registry?: VaultRegistryHooks;
   users?: AdminUserHooks;
+  setupToken?: string;
   authenticateExternal?: (verifier: string) => Promise<Authority | null>;
 }
+
+const adminSessionTtlMs = 12 * 60 * 60 * 1000;
 
 export class ProtocolService {
   readonly #vault: VaultStore;
@@ -153,6 +156,7 @@ export class ProtocolService {
   readonly #onRevoke: ((deviceId: string) => void) | undefined;
   readonly #registry: VaultRegistryHooks | undefined;
   readonly #users: AdminUserHooks | undefined;
+  readonly #setupToken: string | undefined;
   readonly #authenticateExternal: ((verifier: string) => Promise<Authority | null>) | undefined;
   readonly #uploads = new Map<string, number>();
   #collection: Promise<void> | undefined;
@@ -167,6 +171,7 @@ export class ProtocolService {
     this.#onRevoke = options.onRevoke;
     this.#registry = options.registry;
     this.#users = options.users;
+    this.#setupToken = options.setupToken?.trim() || undefined;
     this.#authenticateExternal = options.authenticateExternal;
   }
 
@@ -237,41 +242,182 @@ export class ProtocolService {
         return json({ ...identity, deviceId, deviceCredential });
       }
 
+      if (pathname === endpoints.serverInfo && method === "GET") {
+        if (!this.#users || !this.#vault.getServerConfig) throw new ProtocolError("not_found");
+        if (url.search !== "") throw new ProtocolError("invalid_input");
+        const cfg = await this.#vault.getServerConfig();
+        return json({
+          adminConfigured: cfg.adminHash !== null,
+          setupTokenRequired: this.#setupToken !== undefined,
+          registrationMode: cfg.registrationMode,
+          defaultQuotaBytes: cfg.defaultQuotaBytes,
+        });
+      }
+
+      if (pathname === endpoints.adminSetup && method === "POST") {
+        if (!this.#users || !this.#vault.getServerConfig || !this.#vault.setupAdmin || !this.#vault.createAdminSession) {
+          throw new ProtocolError("not_found");
+        }
+        if (url.search !== "") throw new ProtocolError("invalid_input");
+        const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
+        if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+        const req = parseAdminSetupRequest(await readJson(request, authBodyLimit));
+        const existing = await this.#vault.getServerConfig();
+        if (existing.adminHash !== null) throw new ProtocolError("forbidden");
+        if (this.#setupToken !== undefined && (!req.setupToken || !equalVerifier(req.setupToken, this.#setupToken))) {
+          throw new ProtocolError("forbidden");
+        }
+        const { salt, hash } = await hashAdminPassword(req.password);
+        const saved = await this.#vault.setupAdmin({
+          username: req.username,
+          salt,
+          hash,
+          registrationMode: req.registrationMode ?? existing.registrationMode,
+          defaultQuotaBytes: req.defaultQuotaBytes ?? existing.defaultQuotaBytes,
+          maxUsers: req.maxUsers !== undefined ? req.maxUsers : existing.maxUsers,
+          now,
+        });
+        const token = newSecret();
+        const expiresAtMs = now + adminSessionTtlMs;
+        await this.#vault.createAdminSession(await digest(token), expiresAtMs, now);
+        return json({ token, username: saved.adminUsername ?? req.username, expiresAtMs }, 201);
+      }
+
+      if (pathname === endpoints.adminLogin && method === "POST") {
+        if (!this.#users || !this.#vault.getServerConfig || !this.#vault.createAdminSession) {
+          throw new ProtocolError("not_found");
+        }
+        if (url.search !== "") throw new ProtocolError("invalid_input");
+        const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
+        if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+        const req = parseAdminLoginRequest(await readJson(request, authBodyLimit));
+        const cfg = await this.#vault.getServerConfig();
+        if (!cfg.adminUsername || !cfg.adminSalt || !cfg.adminHash || cfg.adminUsername !== req.username) {
+          throw new ProtocolError("unauthenticated");
+        }
+        if (!await verifyAdminPassword(req.password, cfg.adminSalt, cfg.adminHash)) {
+          throw new ProtocolError("unauthenticated");
+        }
+        const token = newSecret();
+        const expiresAtMs = now + adminSessionTtlMs;
+        await this.#vault.createAdminSession(await digest(token), expiresAtMs, now);
+        return json({ token, username: cfg.adminUsername, expiresAtMs });
+      }
+
       if (pathname === endpoints.userSignup && method === "POST") {
-        if (!this.#users) throw new ProtocolError("not_found");
+        if (!this.#users || !this.#vault.getServerConfig || !this.#vault.getUserByUsername || !this.#vault.listUsers || !this.#vault.consumeUserInvite) {
+          throw new ProtocolError("not_found");
+        }
         if (url.search !== "") throw new ProtocolError("invalid_input");
         const retry = await this.#vault.recordRequest(`enrollment:${clientAddress}`, now, this.#enrollmentRequestsPerMinute);
         if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
         const signup = parseUserSignupRequest(await readJson(request, authBodyLimit));
-        return json(await this.#users.signupUser(signup, now), 201);
+        const cfg = await this.#vault.getServerConfig();
+        if (cfg.registrationMode === "closed") throw new ProtocolError("forbidden");
+        if (await this.#vault.getUserByUsername(signup.username) !== null) throw new ProtocolError("name_conflict");
+        if (cfg.maxUsers !== null && (await this.#vault.listUsers()).length >= cfg.maxUsers) {
+          throw new ProtocolError("limit_exceeded");
+        }
+        let quotaBytes = cfg.defaultQuotaBytes;
+        if (cfg.registrationMode === "invite") {
+          if (!signup.inviteCode) throw new ProtocolError("invitation_invalid");
+          ({ quotaBytes } = await this.#vault.consumeUserInvite(await digest(signup.inviteCode), now));
+        } else if (signup.inviteCode) {
+          ({ quotaBytes } = await this.#vault.consumeUserInvite(await digest(signup.inviteCode), now));
+        }
+        return json(await this.#users.signupUser(signup, quotaBytes, now), 201);
       }
 
       if (pathname.startsWith("/v1/auth/")) {
         return await this.#handleAuth(request, url, clientAddress, now);
       }
 
-      const authority = await this.#authority(request);
-      const bucket = authority.kind === "owner" ? "owner" : `device:${authority.deviceId}`;
-      const retry = await this.#vault.recordRequest(bucket, now, this.#requestsPerMinute);
-      if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
-
       if (pathname.startsWith("/v1/admin/")) {
-        if (authority.kind !== "owner") throw new ProtocolError("forbidden");
         if (!this.#users) throw new ProtocolError("not_found");
         if (url.search !== "") throw new ProtocolError("invalid_input");
-        if (pathname === endpoints.adminInvites && method === "POST") {
-          const raw = await readBody(request, authBodyLimit);
-          const parsed = raw.byteLength === 0
-            ? {}
-            : (() => {
-                requireMediaType(request, "application/json");
-                try { return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(raw)) as unknown; }
-                catch { throw new ProtocolError("invalid_input"); }
-              })();
-          const req = parseAdminInviteRequest(parsed);
-          const quotaBytes = req.quotaBytes ?? defaultUserQuotaBytes;
-          const expiresAtMs = now + (req.expiresInHours ?? defaultUserInviteHours) * 3_600_000;
-          return json(await this.#users.issueUserInvite(quotaBytes, expiresAtMs, now), 201);
+        const authorization = request.headers.get("authorization");
+        const bearer = authorization?.match(/^Bearer ([A-Za-z0-9_-]+)$/i)?.[1];
+        if (!isSecret(bearer)) throw new ProtocolError("unauthenticated");
+        const tokenHash = await digest(bearer);
+        const isSession = Boolean(this.#vault.verifyAdminSession && await this.#vault.verifyAdminSession(tokenHash, now));
+        if (!isSession) {
+          const auth = await this.#resolveAuthority(tokenHash);
+          if (!auth) throw new ProtocolError("unauthenticated");
+          if (auth.kind !== "owner") throw new ProtocolError("forbidden");
+        }
+        const retry = await this.#vault.recordRequest("owner", now, this.#requestsPerMinute);
+        if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
+
+        if (pathname === endpoints.adminLogout && method === "POST") {
+          if (isSession) await this.#vault.deleteAdminSession?.(tokenHash);
+          return empty();
+        }
+        if (pathname === endpoints.adminConfig) {
+          if (!this.#vault.getServerConfig || !this.#vault.updateServerConfig) throw new ProtocolError("not_found");
+          if (method === "GET") {
+            const cfg = await this.#vault.getServerConfig();
+            return json({
+              adminConfigured: cfg.adminHash !== null,
+              adminUsername: cfg.adminUsername,
+              registrationMode: cfg.registrationMode,
+              defaultQuotaBytes: cfg.defaultQuotaBytes,
+              maxUsers: cfg.maxUsers,
+            });
+          }
+          if (method === "PATCH") {
+            const patch = parseAdminUpdateConfigRequest(await readJson(request, authBodyLimit));
+            const passwordPatch = patch.newPassword ? await hashAdminPassword(patch.newPassword) : undefined;
+            const cfg = await this.#vault.updateServerConfig({
+              ...(patch.registrationMode !== undefined ? { registrationMode: patch.registrationMode } : {}),
+              ...(patch.defaultQuotaBytes !== undefined ? { defaultQuotaBytes: patch.defaultQuotaBytes } : {}),
+              ...(patch.maxUsers !== undefined ? { maxUsers: patch.maxUsers } : {}),
+              ...(passwordPatch ? { adminSalt: passwordPatch.salt, adminHash: passwordPatch.hash } : {}),
+            });
+            return json({
+              adminConfigured: cfg.adminHash !== null,
+              adminUsername: cfg.adminUsername,
+              registrationMode: cfg.registrationMode,
+              defaultQuotaBytes: cfg.defaultQuotaBytes,
+              maxUsers: cfg.maxUsers,
+            });
+          }
+          throw new ProtocolError("not_found");
+        }
+        if (pathname === endpoints.adminInvites) {
+          if (method === "GET") {
+            if (!this.#vault.listUserInvites) throw new ProtocolError("not_found");
+            const invites = (await this.#vault.listUserInvites(now)).map(({ inviteId, quotaBytes, expiresAtMs, createdAtMs }) => ({
+              inviteId, quotaBytes, expiresAtMs, createdAtMs,
+            }));
+            return json({ invites });
+          }
+          if (method === "POST") {
+            if (!this.#vault.issueUserInvite || !this.#vault.getServerConfig) throw new ProtocolError("not_found");
+            const raw = await readBody(request, authBodyLimit);
+            const parsed = raw.byteLength === 0
+              ? {}
+              : (() => {
+                  requireMediaType(request, "application/json");
+                  try { return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(raw)) as unknown; }
+                  catch { throw new ProtocolError("invalid_input"); }
+                })();
+            const req = parseAdminInviteRequest(parsed);
+            const cfg = await this.#vault.getServerConfig();
+            const quotaBytes = req.quotaBytes ?? cfg.defaultQuotaBytes;
+            const expiresAtMs = now + (req.expiresInHours ?? defaultUserInviteHours) * 3_600_000;
+            const inviteId = crypto.randomUUID();
+            const inviteCode = newSecret();
+            await this.#vault.issueUserInvite(inviteId, await digest(inviteCode), quotaBytes, expiresAtMs, now);
+            return json({ inviteId, inviteCode, quotaBytes, expiresAtMs }, 201);
+          }
+          throw new ProtocolError("not_found");
+        }
+        const inviteIdParam = pathname.match(/^\/v1\/admin\/invites\/([^/]+)$/)?.[1];
+        if (inviteIdParam !== undefined && method === "DELETE") {
+          if (!this.#vault.revokeUserInvite) throw new ProtocolError("not_found");
+          const revoked = await this.#vault.revokeUserInvite(decodeURIComponent(inviteIdParam));
+          if (!revoked) throw new ProtocolError("not_found");
+          return empty();
         }
         if (pathname === endpoints.adminUsers && method === "GET") {
           return json({ users: await this.#users.listUsers() });
@@ -289,6 +435,11 @@ export class ProtocolService {
         }
         throw new ProtocolError("not_found");
       }
+
+      const authority = await this.#authority(request);
+      const bucket = authority.kind === "owner" ? "owner" : `device:${authority.deviceId}`;
+      const retry = await this.#vault.recordRequest(bucket, now, this.#requestsPerMinute);
+      if (retry !== null) return failure("throttled", { retryAfterSeconds: retry });
 
       if (authority.kind !== "owner" && await this.#vault.isTenantDisabled?.()) {
         throw new ProtocolError("forbidden");

@@ -1,13 +1,14 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type {
-  AdminInviteResponse, AdminUpdateUserRequest, AdminUserSummary,
+  AdminUpdateUserRequest, AdminUserSummary,
   UserSignupRequest, UserSignupResponse, VaultLimits, VaultSummary,
 } from "../../protocol/v1.ts";
 import { ProtocolError, isId, isUsername, normalizeUsername } from "../../protocol/validation.ts";
 import { digest, newSecret } from "../crypto.ts";
 import { ProtocolService, fakeAuthParams } from "../service.ts";
 import type { AdminUserHooks, VaultRegistryHooks } from "../service.ts";
+import { renderServerWebUi } from "../web-ui.ts";
 import { DiskBlobStore, syncDirectory } from "./disk-blobs.ts";
 import { SqliteVaultStore } from "./sqlite-vault.ts";
 import { NodeWakeHub } from "./wake.ts";
@@ -33,6 +34,7 @@ export interface NodeVaultManagerOptions {
   enrollmentRequestsPerMinute?: number;
   now?: () => number;
   isTenant?: boolean;
+  setupToken?: string;
 }
 
 function rewritePath(request: Request, nextPathname: string): Request {
@@ -84,10 +86,9 @@ export class NodeVaultManager {
       ? undefined
       : {
           listUsers: () => this.#listUsers(),
-          issueUserInvite: (quotaBytes, expiresAtMs, now) => this.#issueUserInvite(quotaBytes, expiresAtMs, now),
           updateUser: (username, patch, now) => this.#updateUser(username, patch, now),
           claimPrimaryUsername: (username, now) => this.#claimPrimaryUsername(username, now),
-          signupUser: (request, now) => this.#signupUser(request, now),
+          signupUser: (request, quotaBytes, now) => this.#signupUser(request, quotaBytes, now),
         };
     const service = new ProtocolService({
       vault: options.primaryVault,
@@ -95,6 +96,7 @@ export class NodeVaultManager {
       ...(options.now ? { now: options.now } : {}),
       ...(options.requestsPerMinute !== undefined ? { requestsPerMinute: options.requestsPerMinute } : {}),
       ...(options.enrollmentRequestsPerMinute !== undefined ? { enrollmentRequestsPerMinute: options.enrollmentRequestsPerMinute } : {}),
+      ...(options.setupToken ? { setupToken: options.setupToken } : {}),
       onCommit: (event) => wakeHub.notifyCommit(event),
       onRevoke: (deviceId) => this.#revokeAcrossAll(deviceId),
       registry,
@@ -198,12 +200,6 @@ export class NodeVaultManager {
     return loader;
   }
 
-  async #issueUserInvite(quotaBytes: number, expiresAtMs: number, now: number): Promise<AdminInviteResponse> {
-    const inviteCode = newSecret();
-    this.#primary.vault.issueUserInvite(await digest(inviteCode), quotaBytes, expiresAtMs, now);
-    return { inviteCode, quotaBytes, expiresAtMs };
-  }
-
   async #listUsers(): Promise<AdminUserSummary[]> {
     const records = this.#primary.vault.listUsers();
     const summaries: AdminUserSummary[] = [];
@@ -264,11 +260,7 @@ export class NodeVaultManager {
     };
   }
 
-  async #signupUser(request: UserSignupRequest, now: number): Promise<UserSignupResponse> {
-    if (this.#primary.vault.getUserByUsername(request.username) !== null) {
-      throw new ProtocolError("name_conflict");
-    }
-    const { quotaBytes } = this.#primary.vault.consumeUserInvite(await digest(request.inviteCode), now);
+  async #signupUser(request: UserSignupRequest, quotaBytes: number, now: number): Promise<UserSignupResponse> {
     const userId = crypto.randomUUID();
     const usersRoot = join(this.#directory, "users");
     const dir = this.#userDirectory(userId);
@@ -414,6 +406,10 @@ export class NodeVaultManager {
 
   async handle(request: Request, clientAddress = "local"): Promise<Response> {
     const url = new URL(request.url);
+    if (!this.#isTenant && request.method === "GET") {
+      const ui = renderServerWebUi(url.pathname);
+      if (ui) return ui;
+    }
     if (!this.#isTenant) {
       const userMatch = url.pathname.match(/^\/v1\/u\/([^/]+)(\/.*)$/);
       if (userMatch) {
